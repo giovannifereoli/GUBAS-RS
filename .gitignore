@@ -26,3 +26,6 @@ output_sun/
 
 # scratch folder of the example scripts
 example/run/
+
+# local OD tutorial results (not part of the repository)
+example/tutorial_results/
