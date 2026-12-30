@@ -7,6 +7,8 @@
 //!   `f64` for auto-differentiation.
 //! - [`promote_params`] — lift `Params<f64>` → `Params<U>` for dual-number AD.
 
+use std::sync::Arc;
+
 use crate::math3::{Mat3, Scalar};
 
 // ── Cube ─────────────────────────────────────────────────────────────────────
@@ -214,11 +216,13 @@ pub struct Params<T = f64> {
     /// Truncation order of the mutual gravity expansion (integer l_max).
     pub n: usize,
     /// T_k combinatorial weights used in the mutual potential sum (Hou 2016).
-    pub tk: Vec<Vec<f64>>,
-    /// a_k coefficients in the mutual potential expansion.
-    pub a: Vec<f64>,
-    /// b_k coefficients in the mutual potential expansion.
-    pub b: Vec<f64>,
+    /// Shared, so that copies of the parameters (one per augmented-state
+    /// evaluation, see [`Params::with_theta`]) do not copy the tables.
+    pub tk: Arc<Vec<Vec<f64>>>,
+    /// a_k coefficients in the mutual potential expansion ((n+1)^7 entries).
+    pub a: Arc<Vec<f64>>,
+    /// b_k coefficients in the mutual potential expansion ((n+1)^7 entries).
+    pub b: Arc<Vec<f64>>,
 
     // ── Physics toggles (0 = off, 1 = on) ─────────────────────────────────────
     /// Enable 3rd-body flyby perturbation (hyperbolic orbit).
@@ -249,7 +253,8 @@ pub struct Params<T = f64> {
     pub n_hyp: f64,
 
     // ── Heliocentric orbit parameters ──────────────────────────────────────────
-    /// Mass of the heliocentric solar body used for tidal/radiation perturbation (kg).
+    /// Mass of the Sun for the heliocentric Kepler orbit (kg): the config's
+    /// "Sun Mass" entry of the heliocentric section.
     pub msolar: f64,
     /// Semi-major axis of the heliocentric orbit (km).
     pub a_helio: f64,
@@ -301,7 +306,8 @@ pub struct Params<T = f64> {
     pub idb: Mat3<T>,
 
     // ── Solar mass ─────────────────────────────────────────────────────────────
-    /// Mass of the Sun (kg), used to compute mean motion of the binary's heliocentric orbit.
+    /// Mass of the Sun for the legacy Hill solar-gravity model (kg): the
+    /// config's "Solar Mass" entry; sets [`Params::mean_motion`].
     pub msun: f64,
 }
 
@@ -687,17 +693,18 @@ impl Params<f64> {
         let (order, _, _) = ics.expansion_orders();
         let mc = ta.get(0, 0, 0);
         let ms = tb.get(0, 0, 0);
+        // Hill model: circular orbit of radius sol_rad [AU] × au_def [km/AU].
         let mean_motion = (ics.g * (ics.msun + mc + ms)
-                           / (ics.sol_rad * ics.au_def / 1000.0).powi(3)).sqrt();
+                           / (ics.sol_rad * ics.au_def).powi(3)).sqrt();
         let mut params = Params {
             g: ics.g,
             m: mc * ms / (mc + ms),
             nu: ms / (mc + ms),
             ta, tb, ia, ib,
             n: order,
-            tk: crate::coefficients::tk_calc(order),
-            a:  crate::coefficients::a_calc(order),
-            b:  crate::coefficients::b_calc(order),
+            tk: Arc::new(crate::coefficients::tk_calc(order)),
+            a:  Arc::new(crate::coefficients::a_calc(order)),
+            b:  Arc::new(crate::coefficients::b_calc(order)),
             flyby_toggle: ics.flyby_toggle,
             helio_toggle: ics.helio_toggle,
             sg_toggle:    ics.sg_toggle,
@@ -795,7 +802,7 @@ mod tests {
         let mut p = Params {
             g: 6.674e-20, m: ma*mb/(ma+mb), nu: mb/(ma+mb),
             ta, tb, ia: crate::math3::diag(ia), ib: crate::math3::diag(ib),
-            n, tk: tk_calc(n), a: a_calc(n), b: b_calc(n),
+            n, tk: tk_calc(n).into(), a: a_calc(n).into(), b: b_calc(n).into(),
             flyby_toggle: 0, helio_toggle: 0, sg_toggle: 0, tt_toggle: 0,
             mplanet: 0.0, a_hyp: -1.0, e_hyp: 1.5,
             i_hyp: 0.0, raan_hyp: 0.0, om_hyp: 0.0, tau_hyp: 0.0, n_hyp: 0.0,

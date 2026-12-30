@@ -11,13 +11,12 @@
 //! # Normalisation scales
 //! Given initial state `x0` with `|r0| = nr`:
 //! - Length scale: `nr` (km)
-//! - Mass scale:   `nm = Ma + Mb` (kg)
+//! - Mass scale:   `nm = Ma·Mb/(Ma + Mb)`, the reduced mass (kg)
 //! - Time scale:   `nt = sqrt(G·nm / nr³)` (1/s)
 
-use crate::inertia::{dt_dc, inertia_rot};
 use crate::math3::*;
-use crate::potential::{du_c, du_x};
-use crate::types::{Cube, Params};
+use crate::series::{mutual_partials, series};
+use crate::types::Params;
 
 // ── outer product helper ──────────────────────────────────────────────────────
 
@@ -36,36 +35,15 @@ fn outer(a: Vec3, b: Vec3) -> Mat3 {
 ///
 /// Mirrors `void map_potential_partials(mat* C, mat* r, ...)`.
 pub fn map_potential_partials_lgvi(c: Mat3, r: Vec3, p: &Params) -> (Vec3, Vec3) {
-    let r_mag = norm(r).max(1e-30);
-    let e     = scale_v(1.0 / r_mag, r);
-
-    let tbp = inertia_rot(c, p.n, &p.tb);
-
-    let dts: [[Cube; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| dt_dc(i, j, c, p.n, &p.tb))
-    });
-
-    let du_dr: Vec3 = [
-        du_x(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, 0, &p.ta, &tbp),
-        du_x(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, 1, &p.ta, &tbp),
-        du_x(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, 2, &p.ta, &tbp),
-    ];
-
-    let du_cols: [Vec3; 3] = std::array::from_fn(|col| {
-        [
-            du_c(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, &p.ta, &dts[0][col]),
-            du_c(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, &p.ta, &dts[1][col]),
-            du_c(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, &p.ta, &dts[2][col]),
-        ]
-    });
+    let mp = mutual_partials(p.g, &series(p.n), r, c, &p.ta, &p.tb);
 
     // M = Σ_col  cross(C[:,col], du/dC[:,col])  — torque on secondary (A frame)
     let m_grav = add_v(add_v(
-        cross(col(c, 0), du_cols[0]),
-        cross(col(c, 1), du_cols[1])),
-        cross(col(c, 2), du_cols[2]));
+        cross(col(c, 0), col(mp.du_dc, 0)),
+        cross(col(c, 1), col(mp.du_dc, 1))),
+        cross(col(c, 2), col(mp.du_dc, 2)));
 
-    (du_dr, m_grav)
+    (mp.du_dr, m_grav)
 }
 
 // ── F_exp_calc (Rodrigues / exponential-map implicit solver) ──────────────────
@@ -376,7 +354,7 @@ mod tests {
             ta, tb,
             ia: eye(),
             ib: eye(),
-            n, tk: tk_calc(n), a: a_calc(n), b: b_calc(n),
+            n, tk: tk_calc(n).into(), a: a_calc(n).into(), b: b_calc(n).into(),
             flyby_toggle: 0, helio_toggle: 0, sg_toggle: 0, tt_toggle: 0,
             mplanet: 0.0,
             a_hyp: -1.0, e_hyp: 1.5, i_hyp: 0.0, raan_hyp: 0.0,

@@ -3,3 +3,4 @@ scipy
 matplotlib
 maturin
 pytest
+fonttools   # figstyle.py: CMU Serif as TrueType (falls back to DejaVu without it)

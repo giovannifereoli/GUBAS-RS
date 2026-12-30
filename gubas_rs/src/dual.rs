@@ -186,7 +186,11 @@ impl Float for Dual {
     }
     fn powf(self, n: Self) -> Self {
         let re  = self.re.powf(n.re);
-        let eps = re * (n.re * self.eps / self.re + self.re.ln() * n.eps);
+        // d(x^n) = n x^(n-1) dx + x^n ln(x) dn.  The second term only exists
+        // when the exponent carries a derivative: skipping it otherwise keeps
+        // x ≤ 0 with a constant exponent finite (ln x would be NaN there).
+        let mut eps = if self.eps != 0.0 { n.re * self.re.powf(n.re - 1.0) * self.eps } else { 0.0 };
+        if n.eps != 0.0 { eps += re * self.re.ln() * n.eps; }
         Self::new(re, eps)
     }
     fn sqrt(self) -> Self {

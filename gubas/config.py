@@ -2,8 +2,8 @@
 
 import configparser
 import math
+import os
 import numpy as np
-from numpy import linalg as la
 
 from .benchmark import read_bench
 
@@ -17,8 +17,9 @@ def hou_config_read(filename):
       - G                : km³/(kg·s²)
       - angles           : rad
 
-    Returns a tuple of 54 values matching the order expected by
-    ``write_icfile`` and ``hou_shell_cfg.py``.
+    Returns a tuple of 56 values (named in ``CONFIG_FIELDS``) matching the
+    order expected by ``write_icfile`` and ``scripts/hou_shell_cfg.py``.  See
+    ``read_config`` for the same values as a dictionary.
     """
     cfg = configparser.ConfigParser()
     cfg.read(filename)
@@ -68,7 +69,9 @@ def hou_config_read(filename):
     raan_hyp      = cfg.getfloat("Additional Forces and Perturbations", "RAAN")
     om_hyp        = cfg.getfloat("Additional Forces and Perturbations", "Argument of Periapsis")
     tau_hyp       = cfg.getfloat("Additional Forces and Perturbations", "Flyby Time")
-    msolar        = cfg.getfloat("Additional Forces and Perturbations", "Solar Mass")
+    # The heliocentric Kepler orbit uses the "Sun Mass" entry of its own
+    # section, the legacy Hill model the "Solar Mass" entry of its section.
+    msolar        = cfg.getfloat("Additional Forces and Perturbations", "Sun Mass")
     a_helio       = cfg.getfloat("Additional Forces and Perturbations", "Heliocentric Semimajor Axis")
     e_helio       = cfg.getfloat("Additional Forces and Perturbations", "Heliocentric Eccentricity")
     i_helio       = cfg.getfloat("Additional Forces and Perturbations", "Heliocentric Inclination")
@@ -79,15 +82,18 @@ def hou_config_read(filename):
     au_def        = cfg.getfloat("Additional Forces and Perturbations", "AU Definition") / 1000.0  # m → km
     love1         = cfg.getfloat("Additional Forces and Perturbations", "Primary Love Number")
     love2         = cfg.getfloat("Additional Forces and Perturbations", "Secondary Love Number")
-    refrad1       = cfg.getfloat("Additional Forces and Perturbations", "Primary Reference Radius")
-    refrad2       = cfg.getfloat("Additional Forces and Perturbations", "Secondary Reference Radius")
+    refrad1       = cfg.getfloat("Additional Forces and Perturbations", "Primary Reference Radius") / 1000.0  # m → km
+    refrad2       = cfg.getfloat("Additional Forces and Perturbations", "Secondary Reference Radius") / 1000.0
     eps1          = cfg.getfloat("Additional Forces and Perturbations", "Primary Tidal Lag Angle")
     eps2          = cfg.getfloat("Additional Forces and Perturbations", "Secondary Tidal Lag Angle")
-    msun          = cfg.getfloat("Additional Forces and Perturbations", "Sun Mass")
+    msun          = cfg.getfloat("Additional Forces and Perturbations", "Solar Mass")
 
     if fahnestock_flag:
+        # the Fahnestock files sit next to the config
+        folder = os.path.dirname(os.path.abspath(filename))
         g, rho_a, rho_b, x0 = read_bench(
-            "systemdata_standard_MKS_units", "initstate_standard_MKS_units"
+            os.path.join(folder, "systemdata_standard_MKS_units"),
+            os.path.join(folder, "initstate_standard_MKS_units"),
         )
     else:
         g    = cfg.getfloat("Gravity Parameter", "G") / 1.0e9  # m³/(kg·s²) → km³/(kg·s²)
@@ -159,7 +165,8 @@ def hou_config_read(filename):
             ]).T
             x0[12:21] = cc_mat.reshape(9)
 
-        # rotate secondary angular velocity from A frame to B frame
+        # the config gives the secondary's angular velocity in B; the state
+        # stores it in A (ω_A = C ω_B with C the B-to-A rotation)
         x0[9:12] = c_mat @ x0[9:12]
 
     return (
@@ -175,3 +182,27 @@ def hou_config_read(filename):
         love1, love2, refrad1, refrad2, eps1, eps2,
         msun, post_processing,
     )
+
+
+CONFIG_FIELDS = (
+    "g", "n", "na", "nb", "aa", "ba", "ca", "ab", "bb", "cb",
+    "a_shape", "b_shape", "rho_a", "rho_b", "t0", "tf",
+    "tet_file_a", "vert_file_a", "tet_file_b", "vert_file_b",
+    "x0", "tgen", "integ", "h", "tol",
+    "out_freq", "out_time_name", "case",
+    "flyby_toggle", "helio_toggle", "sg_toggle", "tt_toggle",
+    "mplanet", "a_hyp", "e_hyp", "i_hyp", "raan_hyp", "om_hyp", "tau_hyp",
+    "msolar", "a_helio", "e_helio", "i_helio", "raan_helio", "om_helio", "tau_helio",
+    "sol_rad", "au_def",
+    "love1", "love2", "refrad1", "refrad2", "eps1", "eps2",
+    "msun", "post_processing",
+)
+"""Names of the values returned by ``hou_config_read``, in order."""
+
+
+def read_config(filename):
+    """Parse a GUBAS config file into a dictionary keyed by ``CONFIG_FIELDS``.
+
+    Same values and units (km-kg-s) as ``hou_config_read``.
+    """
+    return dict(zip(CONFIG_FIELDS, hou_config_read(filename)))

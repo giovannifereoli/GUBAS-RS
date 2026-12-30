@@ -1,6 +1,6 @@
 [package]
 name = "gubas_rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 # cdylib  → Python extension module (maturin / pyo3)
@@ -16,8 +16,13 @@ path = "src/main.rs"
 [features]
 default = []
 # Enable the Python extension. Activated automatically by maturin via pyproject.toml.
-extension-module = ["dep:pyo3"]
+extension-module = ["dep:pyo3", "dep:numpy"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 [dependencies]
 pyo3       = { version = "0.22", features = ["extension-module", "abi3-py38"], optional = true }
+numpy      = { version = "0.22", optional = true }
 num-traits = "0.2"

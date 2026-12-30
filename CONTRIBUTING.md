@@ -140,8 +140,7 @@ cargo test --lib stokes::tests
 ### Python integration tests
 
 ```bash
-cd example
-python -m pytest -v
+python -m pytest -v        # from the repository root (pytest.ini points at tests/)
 ```
 
 Expected: all tests pass. The pytest suite checks the Python bindings against independent analytical results (monopole potential, Stokes conversion, orbit propagation).
@@ -153,7 +152,7 @@ cd gubas_rs
 cargo fmt --all -- --check
 cargo clippy -- -D warnings
 cargo test
-cd ../example
+cd ..
 python -m pytest -v
 ```
 

@@ -25,7 +25,7 @@ Interface B — model.eval_stm(z_phi_flat, t) → rhs_flat
   └──────────┴────────────┴────────────┘
 
 After propagation Φ_xθ_a and Φ_xθ_b are converted independently to
-∂x/∂C_{lm} and ∂x/∂S_{lm} via the Stokes linear map (stokes_utils.py).
+∂x/∂C_{lm} and ∂x/∂S_{lm} via the Stokes linear map (gubas.stokes).
 
 Usage
 -----
@@ -34,18 +34,14 @@ Usage
   python run_example_OD_stokes_2.py --min-a 2 --max-a 3 --min-b 2 --max-b 2
 """
 
-import sys, os, argparse, time
+import sys, argparse, time
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
 from scipy.integrate import solve_ivp
 
-REPO_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-EXAMPLE_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(REPO_ROOT)
-sys.path.append(EXAMPLE_DIR)
+from paths import CONFIG, REPO_ROOT, enter_run_dir
 
-from stokes_utils import convert_phi_xt_to_cs, cs_labels, inertia_labels
+import gubas  # noqa: E402
+from gubas.stokes import convert_phi_xt_to_cs, cs_labels, inertia_labels  # noqa: E402
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 p = argparse.ArgumentParser()
@@ -55,12 +51,12 @@ p.add_argument("--min-b",  type=int, default=2, help="secondary min degree (defa
 p.add_argument("--max-b",  type=int, default=2, help="secondary max degree (default 2)")
 p.add_argument("--rtol",   type=float, default=1e-10, help="scipy relative tolerance")
 p.add_argument("--skip-rust", action="store_true",
-               help="skip Rust run, use existing output_phi_aug/")
+               help="skip Rust run, use existing run/output_phi_aug/")
 args = p.parse_args()
 MIN_A, MAX_A = args.min_a, args.max_a
 MIN_B, MAX_B = args.min_b, args.max_b
 
-os.chdir(EXAMPLE_DIR)
+enter_run_dir()  # generated files go to example/run/
 
 try:
     import gubas_rs
@@ -78,9 +74,11 @@ print("=" * 60)
 print("Step 1: Build AugmentedDynamicsModel (both bodies)")
 print("=" * 60)
 
+cfg = gubas.prepare(CONFIG, work_dir=".")   # writes run/ic_input.txt
 model = gubas_rs.AugmentedDynamicsModel(
     min_degree_a=MIN_A, max_degree_a=MAX_A,
     min_degree_b=MIN_B, max_degree_b=MAX_B,
+    generate=True,
 )
 
 N_AUG   = model.n_aug
@@ -138,7 +136,7 @@ phi0_flat = np.eye(N_AUG).ravel()
 y0        = np.concatenate([z0, phi0_flat])   # length N_AUG + N_AUG²
 
 def aug_ode(t, y):
-    return np.array(model.eval_stm(y.tolist(), t))
+    return model.eval_stm(y, t)
 
 print(f"  y0 length = {len(y0)} = {N_AUG} + {N_AUG}²")
 print(f"  Propagating t=[{t0:.0f}, {tf:.0f}] s,  rtol={args.rtol:.0e} …")
@@ -208,10 +206,13 @@ phi_xtb_sci  = phi_sci[:n_match,  :30, 30+N_A:]
 phi_xta_rust = phi_aug_r[:n_match, :30, 30:30+N_A]
 phi_xtb_rust = phi_aug_r[:n_match, :30, 30+N_A:]
 
-phi_xcs_a_sci,  M_a, _ = convert_phi_xt_to_cs(phi_xta_sci,  idx_a, MIN_A, MAX_A)
-phi_xcs_a_rust, _,   _ = convert_phi_xt_to_cs(phi_xta_rust, idx_a, MIN_A, MAX_A)
-phi_xcs_b_sci,  M_b, _ = convert_phi_xt_to_cs(phi_xtb_sci,  idx_b, MIN_B, MAX_B)
-phi_xcs_b_rust, _,   _ = convert_phi_xt_to_cs(phi_xtb_rust, idx_b, MIN_B, MAX_B)
+# T = mass · r0^l · N: each body's mass (kg) and reference radius (km) make ∂x/∂C physical
+sc_a = dict(mass=model.mass_a, r0=cfg["refrad1"])
+sc_b = dict(mass=model.mass_b, r0=cfg["refrad2"])
+phi_xcs_a_sci,  M_a, _ = convert_phi_xt_to_cs(phi_xta_sci,  idx_a, MIN_A, MAX_A, **sc_a)
+phi_xcs_a_rust, _,   _ = convert_phi_xt_to_cs(phi_xta_rust, idx_a, MIN_A, MAX_A, **sc_a)
+phi_xcs_b_sci,  M_b, _ = convert_phi_xt_to_cs(phi_xtb_sci,  idx_b, MIN_B, MAX_B, **sc_b)
+phi_xcs_b_rust, _,   _ = convert_phi_xt_to_cs(phi_xtb_rust, idx_b, MIN_B, MAX_B, **sc_b)
 
 col_cs_a = cs_labels(MIN_A, MAX_A)
 col_cs_b = cs_labels(MIN_B, MAX_B)
@@ -231,91 +232,71 @@ print("\n" + "=" * 60)
 print("Step 6: Plotting")
 print("=" * 60)
 
-fig = plt.figure(figsize=(18, 18))
-fig.suptitle(
-    f"AugmentedDynamicsModel (both bodies) — primary [{MIN_A},{MAX_A}] N_a={N_A}, "
-    f"secondary [{MIN_B},{MAX_B}] N_b={N_B},  N_aug={N_AUG}\n"
-    f"scipy DOP853 (rtol={args.rtol:.0e}) vs Rust RK7(8)",
-    fontsize=11)
-gs = gridspec.GridSpec(4, 4, figure=fig, hspace=0.50, wspace=0.35)
+import plot_helpers as P  # noqa: E402
 
-# ── Row 0: trajectory overlay ─────────────────────────────────────────────
-ax = fig.add_subplot(gs[0, 0:2])
-ax.plot(t_day, np.linalg.norm(xs_rust[:n_match, :3],  axis=1), "C0",   lw=2,   label="Rust")
-ax.plot(t_day, np.linalg.norm(xs_sci[:n_match,  :3],  axis=1), "C1--", lw=1.2, label="scipy")
-ax.set_xlabel("time (days)"); ax.set_ylabel("‖r‖ (km)")
-ax.set_title("Separation"); ax.legend()
+FIG = P.FIG
+hours = ts_cmp / 3600.0
 
-ax = fig.add_subplot(gs[0, 2:4])
-ax.plot(t_day, np.linalg.norm(xs_rust[:n_match, 3:6], axis=1), "C0",   lw=2,   label="Rust")
-ax.plot(t_day, np.linalg.norm(xs_sci[:n_match,  3:6], axis=1), "C1--", lw=1.2, label="scipy")
-ax.set_xlabel("time (days)"); ax.set_ylabel("‖v‖ (km/s)")
-ax.set_title("Velocity magnitude"); ax.legend()
+fig, axs = P.grid_figure([["sep", "vel"], ["dx", "dphi"], ["sens_a", "sens_b"], ["pxcs", "phiaug"]],
+                         height=0.45 + 1.45 * 4 + 0.3)
 
-# ── Row 1: integration errors ──────────────────────────────────────────────
-ax = fig.add_subplot(gs[1, 0:2])
-ax.semilogy(t_day, dr + 1e-30,  "C0", label="Δr (km)")
-ax.semilogy(t_day, dv + 1e-30,  "C1", label="Δv (km/s)")
-ax.set_xlabel("time (days)"); ax.set_ylabel("error")
-ax.set_title("Trajectory error  Rust vs scipy"); ax.legend()
+for key, sl, lab in (("sep", slice(0, 3), r"$\|r\|$  [km]"), ("vel", slice(3, 6), r"$\|v\|$  [m/s]")):
+    ax = axs[key]
+    unit = 1.0 if key == "sep" else 1000.0
+    for case, xs, lw in (("Rust", xs_rust, 1.4), ("scipy", xs_sci, 0.9)):
+        ax.plot(hours, unit * np.linalg.norm(xs[:n_match, sl], axis=1), color=P.CASE_COLOR[case],
+                ls=P.CASE_LS[case], lw=lw, label=case)
+    ax.set_ylabel(lab)
+    P.time_panel(ax, hours)
+    ax.ticklabel_format(axis="y", style="plain", useOffset=False)
+    FIG.legend_above(ax, ncol=2, fontsize=FIG.FS_NOTE)
 
-ax = fig.add_subplot(gs[1, 2:4])
-ax.semilogy(t_day, dphi     + 1e-30, "k",    lw=1.5, label="‖ΔΦ_aug‖_F")
-ax.semilogy(t_day, dphi_xx  + 1e-30, "C0--", lw=1,   label="‖ΔΦ_xx‖_F")
-ax.semilogy(t_day, dphi_xta + 1e-30, "C1--", lw=1,   label="‖ΔΦ_xθ_a‖_F")
-ax.semilogy(t_day, dphi_xtb + 1e-30, "C2--", lw=1,   label="‖ΔΦ_xθ_b‖_F")
-ax.set_xlabel("time (days)"); ax.set_ylabel("Frobenius error")
-ax.set_title("STM block errors  Rust vs scipy"); ax.legend(fontsize=8)
+ax = axs["dx"]
+ax.plot(hours, P.positive(dr), color=P.POS, lw=0.9, label=r"$\|\Delta r\|$  [km]")
+ax.plot(hours, P.positive(dv), color=P.VEL, lw=0.9, ls="--", label=r"$\|\Delta v\|$  [km/s]")
+ax.set_ylabel("scipy − Rust")
+P.time_panel(ax, hours, log=True)
+FIG.legend_above(ax, ncol=2, fontsize=FIG.FS_NOTE)
 
-# ── Row 2: Stokes sensitivity norms ───────────────────────────────────────
-ax = fig.add_subplot(gs[2, 0:2])
-norms_a_r = np.linalg.norm(phi_xcs_a_rust[:, :3, :], axis=1)  # (n, N_cs_a)
-norms_a_s = np.linalg.norm(phi_xcs_a_sci[:,  :3, :], axis=1)
-for j, lbl in enumerate(col_cs_a):
-    ax.semilogy(t_day, norms_a_r[:, j] + 1e-30, lw=1.5, label=f"A·{lbl}")
-    ax.semilogy(t_day, norms_a_s[:, j] + 1e-30, "--", lw=0.8)
-ax.set_xlabel("time (days)"); ax.set_ylabel("‖∂r/∂(C or S)_a‖")
-ax.set_title("Position sensitivity — primary C/S")
-ax.legend(fontsize=6, ncol=2)
+ax = axs["dphi"]
+ax.plot(hours, P.positive(dphi), color=FIG.BLUE, lw=1.2, label=r"$\Phi_{\rm aug}$")
+ax.plot(hours, P.positive(dphi_xx), color=FIG.SKY, lw=0.8, ls="--", label=r"$\Phi_{xx}$")
+ax.plot(hours, P.positive(dphi_xta), color=FIG.PURPLE, lw=0.8, ls=":", label=r"$\Phi_{x\theta_A}$")
+ax.plot(hours, P.positive(dphi_xtb), color=FIG.OLIVE, lw=0.8, ls="-.", label=r"$\Phi_{x\theta_B}$")
+ax.set_ylabel(r"$\|\Delta\Phi\|_F$  [-]")
+P.time_panel(ax, hours, log=True)
+FIG.legend_above(ax, ncol=4, fontsize=FIG.FS_NOTE, title="STM Block, scipy − Rust")
 
-ax = fig.add_subplot(gs[2, 2:4])
-norms_b_r = np.linalg.norm(phi_xcs_b_rust[:, :3, :], axis=1)
-norms_b_s = np.linalg.norm(phi_xcs_b_sci[:,  :3, :], axis=1)
-for j, lbl in enumerate(col_cs_b):
-    ax.semilogy(t_day, norms_b_r[:, j] + 1e-30, lw=1.5, label=f"B·{lbl}")
-    ax.semilogy(t_day, norms_b_s[:, j] + 1e-30, "--", lw=0.8)
-ax.set_xlabel("time (days)"); ax.set_ylabel("‖∂r/∂(C or S)_b‖")
-ax.set_title("Position sensitivity — secondary C/S")
-ax.legend(fontsize=6, ncol=2)
+for key, rust, sci, labels, body in (
+        ("sens_a", phi_xcs_a_rust, phi_xcs_a_sci, col_cs_a, "Primary"),
+        ("sens_b", phi_xcs_b_rust, phi_xcs_b_sci, col_cs_b, "Secondary")):
+    ax = axs[key]
+    P.sensitivity_panel(ax, hours, np.linalg.norm(rust[:, :3, :], axis=1),
+                        np.linalg.norm(sci[:, :3, :], axis=1), labels)
+    ax.set_ylabel(rf"$\|\partial r / \partial (C, S)_{body[0]}\|$  [km]")
+    ax.text(0.97, 0.05, body, transform=ax.transAxes, ha="right", va="bottom",
+            fontsize=FIG.FS_SMALL, bbox=FIG.BOX)
 
-# ── Row 3: final-time heatmaps ─────────────────────────────────────────────
-ax = fig.add_subplot(gs[3, 0:2])
-pxcs_both = np.hstack([phi_xcs_a_rust[-1], phi_xcs_b_rust[-1]])  # (30, N_cs_a+N_cs_b)
-vmax = np.abs(pxcs_both).max() or 1.0
-im = ax.imshow(pxcs_both, aspect="auto", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+ax = axs["pxcs"]
 n_cs_a = len(col_cs_a)
-tick_pos = list(range(n_cs_a)) + [n_cs_a + j for j in range(len(col_cs_b))]
-tick_lbl = [f"A:{l}" for l in col_cs_a] + [f"B:{l}" for l in col_cs_b]
-ax.set_xticks(tick_pos); ax.set_xticklabels(tick_lbl, rotation=45, ha="right", fontsize=7)
-ax.axvline(n_cs_a - 0.5, color="k", lw=1.5, ls="--")
-ax.set_ylabel("state index")
-ax.set_title(f"Φ_xCS (Rust) at t={t_day[-1]:.2f} d  [A | B]")
-plt.colorbar(im, ax=ax)
+P.matrix(ax, np.hstack([phi_xcs_a_rust[-1], phi_xcs_b_rust[-1]]), r"$\Phi_{x,CS}(t_f)$")
+P.state_axes(ax, cols=False)
+ax.axvline(n_cs_a - 0.5, color="0.15", lw=0.6, ls="--")
+ax.set_xticks(np.arange(n_cs_a + len(col_cs_b)),
+              [P.tex_cs(l) for l in col_cs_a] + [P.tex_cs(l) for l in col_cs_b], rotation=90)
+ax.tick_params(axis="x", length=0, labelsize=FIG.FS_SMALL)
+P.panel_title(ax, r"Rust $\partial x / \partial (C, S)$ at $t_f$: Primary | Secondary")
 
-ax = fig.add_subplot(gs[3, 2:4])
-im2 = ax.imshow(np.log10(np.abs(phi_aug_r[-1]) + 1e-30),
-                aspect="auto", cmap="viridis",
-                extent=[0, N_AUG, N_AUG, 0])
-ax.axhline(30,     color="w", lw=0.8, ls="--")
-ax.axhline(30+N_A, color="w", lw=0.8, ls=":")
-ax.axvline(30,     color="w", lw=0.8, ls="--")
-ax.axvline(30+N_A, color="w", lw=0.8, ls=":")
-ax.set_xlabel(f"col  (0-29: x,  30-{29+N_A}: θ_a,  {30+N_A}+: θ_b)")
-ax.set_ylabel(f"row  (0-29: x,  30-{29+N_A}: θ_a,  {30+N_A}+: θ_b)")
-ax.set_title(f"log₁₀|Φ_aug| (Rust, {N_AUG}×{N_AUG}) at final time")
-plt.colorbar(im2, ax=ax)
+ax = axs["phiaug"]
+P.matrix(ax, phi_aug_r[-1], r"$|\Phi_{\rm aug}(t_f)|$", log=True)
+for e, ls in ((30, "--"), (30 + N_A, ":")):
+    ax.axhline(e - 0.5, color="w", lw=0.6, ls=ls)
+    ax.axvline(e - 0.5, color="w", lw=0.6, ls=ls)
+centres = [14.5, 30 + N_A / 2 - 0.5, 30 + N_A + N_B / 2 - 0.5]
+names = [r"$x$", r"$\theta_A$", r"$\theta_B$"]
+ax.set_xticks(centres, names)
+ax.set_yticks(centres, names)
+ax.tick_params(length=0)
+P.panel_title(ax, rf"Rust $\Phi_{{\rm aug}}$ ({N_AUG}×{N_AUG}) at $t_f$")
 
-out_png = os.path.join(EXAMPLE_DIR, "example_results_stokes_2.png")
-fig.savefig(out_png, dpi=130, bbox_inches="tight")
-print(f"  Saved → {out_png}")
-plt.show()
+P.savefig(fig, "example_results_stokes_2.pdf")

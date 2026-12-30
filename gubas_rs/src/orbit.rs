@@ -14,32 +14,36 @@ use crate::math3::{add_v, cross, scale_v};
 ///   `tau` = time of periapsis passage (s).
 ///
 /// Handles both elliptical (ecc < 1) and hyperbolic (ecc > 1) orbits via
-/// Newton's method.  Mirrors `double kepler(double* n_hyp, double t, ...)`.
+/// Newton's method, converged to 1e-14 rad (the C++ original stopped at a
+/// residual of 1e-3 rad, which made the perturber positions noisy).
 pub fn kepler(n_val: f64, t: f64, ecc: f64, tau: f64) -> f64 {
+    const TOL: f64 = 1e-14;
+    const MAX_ITER: usize = 60;
     let mean_anom = n_val * (t - tau);
-    let tol = 0.001_f64;
 
     if ecc > 1.0 {
-        // Hyperbolic case
-        let max_h = (1.0 / ecc).acos();
-        let mut h = mean_anom.clamp(-max_h, max_h);
-        let mut f = mean_anom - ecc * h.sinh() + h;
-        while f.abs() > tol {
-            let df = -ecc * h.cosh() + 1.0;
-            h -= f / df;
-            f = mean_anom - ecc * h.sinh() + h;
+        // Hyperbolic case: M = e sinh H − H.  g(H) is monotonic and convex for
+        // H > 0, so Newton from asinh(M/e) converges without overshoot.
+        let mut h = (mean_anom / ecc).asinh();
+        for _ in 0..MAX_ITER {
+            let dh = (ecc * h.sinh() - h - mean_anom) / (ecc * h.cosh() - 1.0);
+            h -= dh;
+            if dh.abs() <= TOL * h.abs().max(1.0) { break; }
         }
         2.0 * (((ecc + 1.0) / (ecc - 1.0)).sqrt() * (h / 2.0).tanh()).atan()
     } else {
-        // Elliptical case
-        let mut e_anom = mean_anom;
-        let mut f = e_anom - mean_anom - ecc * e_anom.sin();
-        while f.abs() > tol {
-            let df = 1.0 - ecc * e_anom.cos();
-            e_anom -= f / df;
-            f = e_anom - mean_anom - ecc * e_anom.sin();
+        // Elliptic case: M = E − e sin E, solved on M wrapped to (−π, π]
+        // (the true anomaly is returned in (−π, π] either way).
+        let pi = std::f64::consts::PI;
+        let m = mean_anom - 2.0 * pi * ((mean_anom - pi) / (2.0 * pi)).ceil();
+        let mut e_anom = if ecc < 0.8 { m } else { pi.copysign(m) };
+        for _ in 0..MAX_ITER {
+            let de = (e_anom - ecc * e_anom.sin() - m) / (1.0 - ecc * e_anom.cos());
+            e_anom -= de;
+            if de.abs() <= TOL { break; }
         }
-        2.0 * (((1.0 + ecc) / (1.0 - ecc)).sqrt() * (e_anom / 2.0).tan()).atan()
+        2.0 * ((1.0 + ecc).sqrt() * (e_anom / 2.0).sin())
+            .atan2((1.0 - ecc).sqrt() * (e_anom / 2.0).cos())
     }
 }
 
@@ -135,6 +139,37 @@ mod tests {
         let n_motion = 2.0 * std::f64::consts::PI;
         let f = kepler(n_motion, 0.5, 0.0, 0.0);
         close(f, std::f64::consts::PI, 0.01);
+    }
+
+    #[test]
+    fn kepler_satisfies_keplers_equation() {
+        for &e in &[0.0, 0.1, 0.5, 0.9, 0.99] {
+            for k in -20..=20 {
+                let m = 0.37 * k as f64;
+                let f = kepler(1.0, m, e, 0.0);
+                // true → eccentric anomaly → mean anomaly
+                let ea = 2.0 * ((1.0 - e).sqrt() * (f / 2.0).sin())
+                    .atan2((1.0 + e).sqrt() * (f / 2.0).cos());
+                let m_back = ea - e * ea.sin();
+                let d = (m_back - m).rem_euclid(2.0 * std::f64::consts::PI);
+                let d = d.min(2.0 * std::f64::consts::PI - d);
+                assert!(d < 1e-12, "e={e} M={m}: residual {d:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn kepler_hyperbolic_satisfies_keplers_equation() {
+        for &e in &[1.05, 1.5, 3.0, 9.1284] {
+            for k in -20..=20 {
+                let m = 2.5 * k as f64;
+                let f = kepler(1.0, m, e, 0.0);
+                let h = 2.0 * (((e - 1.0) / (e + 1.0)).sqrt() * (f / 2.0).tan()).atanh();
+                let m_back = e * h.sinh() - h;
+                assert!((m_back - m).abs() < 1e-10 * m.abs().max(1.0),
+                        "e={e} M={m}: got {m_back}");
+            }
+        }
     }
 
     // ── kepler2cart ──────────────────────────────────────────────────────────

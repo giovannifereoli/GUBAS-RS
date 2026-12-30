@@ -11,14 +11,13 @@
 //! | 3–5   | v   — relative velocity            | km/s   |
 //! | 6–8   | ωc  — primary angular velocity     | rad/s  |
 //! | 9–11  | ωs  — secondary ang. vel. (A frame)| rad/s  |
-//! | 12–20 | Cc  — inertial-to-A, row-major     | —      |
+//! | 12–20 | Cc  — A-to-inertial (N), row-major | —      |
 //! | 21–29 | C   — B-to-A, row-major            | —      |
 
-use crate::inertia::{dt_dc, inertia_rot};
 use crate::math3::*;
 use crate::orbit::{kepler, kepler2cart};
-use crate::potential::{du_c, du_x};
-use crate::types::{Cube, Params};
+use crate::series::{mutual_partials, series};
+use crate::types::Params;
 use num_traits::NumCast;
 
 // ── helper: unpack state ──────────────────────────────────────────────────────
@@ -154,9 +153,6 @@ pub fn hou_ode<T: Scalar>(x: [T; 30], time: f64, p: &Params<T>) -> [T; 30] {
     let to_t = |v: f64| -> T { <T as NumCast>::from(v).unwrap() };
     let (r, v, wc, ws, cc, c) = unpack(&x);
 
-    let r_mag = norm(r).max(to_t(1e-30_f64));
-    let e     = scale_v(T::one() / r_mag, r);
-
     let ic_inv   = inv3(p.ia);
     let is_inv   = inv3(p.ib);
     let is_inv_c = mat_mul(mat_mul(c, is_inv), transpose(c));
@@ -165,81 +161,29 @@ pub fn hou_ode<T: Scalar>(x: [T; 30], time: f64, p: &Params<T>) -> [T; 30] {
     let ws_s     = mat_vec(transpose(c), ws);
     let ws_tilde = tilde(ws_s);
 
-    let tbp = inertia_rot(c, p.n, &p.tb);
-
     // ── 3rd-body flyby ────────────────────────────────────────────────────
-    // The third-body torques m_sa / m_sb (and m_suna / m_sunb below) are not
-    // added to ω̇, as in the original hou_cpp.cpp; only the orbital
-    // acceleration enters the equations of motion.
-    let (acc_3bp, _m_sa, _m_sb) = if p.flyby_toggle == 1 {
-        let g_f64  = p.g.to_f64().unwrap();
+    // Only the orbital acceleration of the perturber enters the equations of
+    // motion, as in the original hou_cpp.cpp: the C++ also computed its
+    // torques on each body and then discarded them, so they are not computed.
+    let acc_3bp = if p.flyby_toggle == 1 {
         let f0_hyp = kepler(p.n_hyp, time, p.e_hyp, p.tau_hyp);
         let xs     = kepler2cart(p.a_hyp, p.e_hyp, p.i_hyp, p.raan_hyp, p.om_hyp,
-                                 f0_hyp, g_f64, p.mplanet);
+                                 f0_hyp, p.g.to_f64().unwrap(), p.mplanet);
         let r_s_n: Vec3<T> = [to_t(xs[0]), to_t(xs[1]), to_t(xs[2])];
-        let acc = grav_3bp(r_s_n, cc, r, p.nu, p.g, to_t(p.mplanet));
-
-        let r_sa    = add_v(mat_vec(transpose(cc), r_s_n), scale_v( p.nu, r));
-        let r_sb    = add_v(mat_vec(transpose(cc), r_s_n), scale_v(-T::one() + p.nu, r));
-        let rsa_mag = norm(r_sa).max(to_t(1e-30_f64));
-        let rsb_mag = norm(r_sb).max(to_t(1e-30_f64));
-        let e_sa    = scale_v(T::one() / rsa_mag, r_sa);
-        let e_sb    = scale_v(T::one() / rsb_mag, r_sb);
-
-        let mut ts_cube: Cube<T> = Cube::new(p.n);
-        ts_cube.set(0, 0, 0, to_t(p.mplanet));
-
-        let du_sa: Vec3<T> = [
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sa, rsa_mag, 0, &p.ta, &ts_cube),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sa, rsa_mag, 1, &p.ta, &ts_cube),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sa, rsa_mag, 2, &p.ta, &ts_cube),
-        ];
-        let du_sb: Vec3<T> = [
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sb, rsb_mag, 0, &tbp, &ts_cube),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sb, rsb_mag, 1, &tbp, &ts_cube),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sb, rsb_mag, 2, &tbp, &ts_cube),
-        ];
-        let m_sa = cross(r_sa, du_sa);
-        let m_sb = cross(r_sb, du_sb);
-        (acc, m_sa, m_sb)
+        grav_3bp(r_s_n, cc, r, p.nu, p.g, to_t(p.mplanet))
     } else {
-        (zero_v::<T>(), zero_v::<T>(), zero_v::<T>())
+        zero_v::<T>()
     };
 
     // ── heliocentric perturbation ─────────────────────────────────────────
-    let (acc_solar, _m_suna, _m_sunb) = if p.helio_toggle == 1 {
-        let g_f64 = p.g.to_f64().unwrap();
-        let f0_h  = kepler(p.n_helio, time, p.e_helio, p.tau_helio);
-        let xs    = kepler2cart(p.a_helio, p.e_helio, p.i_helio, p.raan_helio, p.om_helio,
-                                f0_h, g_f64, p.msolar);
+    let acc_solar = if p.helio_toggle == 1 {
+        let f0_h = kepler(p.n_helio, time, p.e_helio, p.tau_helio);
+        let xs   = kepler2cart(p.a_helio, p.e_helio, p.i_helio, p.raan_helio, p.om_helio,
+                               f0_h, p.g.to_f64().unwrap(), p.msolar);
         let r_sun_n: Vec3<T> = [to_t(xs[0]), to_t(xs[1]), to_t(xs[2])];
-        let acc = solar_accel(r_sun_n, cc, r, p.nu, p.g, to_t(p.msolar));
-
-        let r_suna    = add_v(mat_vec(transpose(cc), r_sun_n), scale_v( p.nu, r));
-        let r_sunb    = add_v(mat_vec(transpose(cc), r_sun_n), scale_v(-T::one() + p.nu, r));
-        let rsuna_mag = norm(r_suna).max(to_t(1e-30_f64));
-        let rsunb_mag = norm(r_sunb).max(to_t(1e-30_f64));
-        let e_suna    = scale_v(T::one() / rsuna_mag, r_suna);
-        let e_sunb    = scale_v(T::one() / rsunb_mag, r_sunb);
-
-        let mut tsun: Cube<T> = Cube::new(p.n);
-        tsun.set(0, 0, 0, to_t(p.msolar));
-
-        let du_suna: Vec3<T> = [
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_suna, rsuna_mag, 0, &p.ta, &tsun),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_suna, rsuna_mag, 1, &p.ta, &tsun),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_suna, rsuna_mag, 2, &p.ta, &tsun),
-        ];
-        let du_sunb: Vec3<T> = [
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sunb, rsunb_mag, 0, &tbp, &tsun),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sunb, rsunb_mag, 1, &tbp, &tsun),
-            du_x(p.g, p.n, &p.tk, &p.a, &p.b, e_sunb, rsunb_mag, 2, &tbp, &tsun),
-        ];
-        let m_suna = cross(r_suna, du_suna);
-        let m_sunb = cross(r_sunb, du_sunb);
-        (acc, m_suna, m_sunb)
+        solar_accel(r_sun_n, cc, r, p.nu, p.g, to_t(p.msolar))
     } else {
-        (zero_v::<T>(), zero_v::<T>(), zero_v::<T>())
+        zero_v::<T>()
     };
 
     // ── legacy solar gravity ──────────────────────────────────────────────
@@ -256,24 +200,11 @@ pub fn hou_ode<T: Scalar>(x: [T; 30], time: f64, p: &Params<T>) -> [T; 30] {
         (zero_v::<T>(), zero_v::<T>(), zero_v::<T>())
     };
 
-    // ── mutual potential partials ─────────────────────────────────────────
-    let dts: [[Cube<T>; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| dt_dc(i, j, c, p.n, &p.tb))
-    });
-
-    let du_dr: Vec3<T> = [
-        du_x(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, 0, &p.ta, &tbp),
-        du_x(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, 1, &p.ta, &tbp),
-        du_x(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, 2, &p.ta, &tbp),
-    ];
-
-    let du_cols: [Vec3<T>; 3] = std::array::from_fn(|col| {
-        [
-            du_c(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, &p.ta, &dts[0][col]),
-            du_c(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, &p.ta, &dts[1][col]),
-            du_c(p.g, p.n, &p.tk, &p.a, &p.b, e, r_mag, &p.ta, &dts[2][col]),
-        ]
-    });
+    // ── mutual potential partials (one fused pass, see `series`) ──────────
+    let mp = mutual_partials(p.g, &series(p.n), r, c, &p.ta, &p.tb);
+    let du_dr = mp.du_dr;
+    // du_cols[j][i] = ∂U/∂C_ij, the j-th column of ∂U/∂C.
+    let du_cols: [Vec3<T>; 3] = std::array::from_fn(|j| col(mp.du_dc, j));
 
     // ── angular momenta ───────────────────────────────────────────────────
     let la = mat_vec(p.ia, wc);
@@ -360,7 +291,7 @@ mod tests {
         let mut p = Params {
             g, m: ma * mb / (ma + mb), nu: mb / (ma + mb),
             ta, tb, ia, ib,
-            n, tk: tk_calc(n), a: a_calc(n), b: b_calc(n),
+            n, tk: tk_calc(n).into(), a: a_calc(n).into(), b: b_calc(n).into(),
             flyby_toggle: 0, helio_toggle: 0, sg_toggle: 0, tt_toggle: 0,
             mplanet: 0.0,
             a_hyp: -1.0, e_hyp: 1.5, i_hyp: 0.0, raan_hyp: 0.0,

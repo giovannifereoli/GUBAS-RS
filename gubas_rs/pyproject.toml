@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "gubas_rs"
 dynamic = ["version"]  # taken from Cargo.toml
 requires-python = ">=3.8"
+dependencies = ["numpy"]  # arrays in and out of the Python API
 description = "GUBAS Rust core — binary asteroid dynamics integrator"
 classifiers = [
     "Programming Language :: Rust",

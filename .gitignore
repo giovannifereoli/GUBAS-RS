@@ -17,3 +17,12 @@ ic_input.txt
 target/
 .venv/
 __pycache__/
+output_phi/
+output_phi_aug/
+output_h/
+output_sun/
+*.pyc
+.pytest_cache/
+
+# scratch folder of the example scripts
+example/run/

@@ -74,7 +74,8 @@ def postprocess(
 
     if out_freq == -1 or integ == 3:
         # ── time-list or RK87 mode: scan t_out.bin to build index list ──────
-        times = [] if integ == 3 else list(np.genfromtxt(out_time_name, delimiter=","))
+        times = np.array([]) if integ == 3 else np.atleast_1d(
+            np.genfromtxt(out_time_name, delimiter=",")).ravel()
         indices = []
         with open("output_t/t_out.bin", "rb") as f:
             count = 0
@@ -85,7 +86,8 @@ def postprocess(
                 t_val = struct.unpack("d", raw)[0]
                 if integ == 3:
                     indices.append(count)
-                elif t_val in times:
+                elif np.any(np.abs(times - t_val) <= 1e-9 * max(1.0, abs(t_val))):
+                    # tolerant match: the output times are sums of float steps
                     indices.append(count)
                 count += 1
 
@@ -107,8 +109,11 @@ def postprocess(
         # ── fixed-frequency mode ─────────────────────────────────────────────
         if out_freq == 0.0:
             out_freq = h
-        seek_step = int(out_freq / h)
-        n_steps   = int(tf / out_freq + 1)
+        # every seek_step-th record, as many as the run wrote (this also
+        # covers a nonzero start time, which tf / out_freq did not)
+        seek_step = max(1, int(round(out_freq / h)))
+        n_records = os.path.getsize("output_t/t_out.bin") // 8
+        n_steps   = (n_records - 1) // seek_step + 1
 
         x_file = open("output_x/x_out.bin", "rb")
         t_file = open("output_t/t_out.bin", "rb")

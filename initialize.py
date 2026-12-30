@@ -3,7 +3,7 @@
 What it does:
   1. Checks that Rust / cargo is installed.
   2. Creates a local Python virtual environment in .venv.
-  3. Installs Python dependencies inside .venv  (numpy, scipy, matplotlib, maturin, pytest).
+  3. Installs Python dependencies inside .venv  (numpy, scipy, matplotlib, fonttools, maturin, pytest).
   4. Builds the standalone Rust binary  →  gubas_rs/target/release/hou_cpp_final
   5. [--maturin] Builds and installs the maturin Python extension  →  import gubas_rs
 
@@ -135,11 +135,10 @@ def main():
 
     print("\nActivate the environment and run the example:")
     print("  source .venv/bin/activate   # (Windows: .venv\\Scripts\\activate)")
-    print("  cd example")
-    print("  python run_example.py")
+    print("  python example/run_example.py   # figure → example/figures/")
     print("\nRun tests:")
-    print("  cd gubas_rs && cargo test   # Rust unit tests (108)")
-    print("  cd ..      && pytest        # Python tests (24)\n")
+    print("  cd gubas_rs && cargo test   # Rust unit tests")
+    print("  cd ..      && pytest        # Python tests\n")
 
 
 if __name__ == "__main__":

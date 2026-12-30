@@ -221,11 +221,14 @@ pub fn ell_mass_params_met(order: usize, order_body: usize,
     let ia = [mass * (b * b + c * c) / 5.0,
               mass * (a * a + c * c) / 5.0,
               mass * (b * b + a * a) / 5.0];
-    if order_body > 0 {
+    // The closed forms stop at degree 4; integrals above the body's own
+    // truncation order, or above the cube's, are left at zero.
+    let order_body = order_body.min(order);
+    if order_body >= 2 {
         t.set(2, 0, 0, mass * a * a / 5.0);
         t.set(0, 2, 0, mass * b * b / 5.0);
         t.set(0, 0, 2, mass * c * c / 5.0);
-        if order_body > 3 {
+        if order_body >= 4 {
             t.set(4, 0, 0, 3.0 * mass * a.powi(4) / 35.0);
             t.set(0, 4, 0, 3.0 * mass * b.powi(4) / 35.0);
             t.set(0, 0, 4, 3.0 * mass * c.powi(4) / 35.0);

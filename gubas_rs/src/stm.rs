@@ -3,9 +3,11 @@
 // Computes Φ(t, t₀) = ∂x(t)/∂x₀  (30×30) alongside the state trajectory.
 // The ODE closure is fully generic — the integrator is selectable:
 //
-//   propagate_stm_rk87_ad  (preferred) — Dormand-Prince RK7(8) adaptive,
-//                           exact AD Jacobian at every stage (13 per step).
-//                           Same step-control algorithm as the trajectory rk87.
+//   solve_stm / solve_augmented (preferred) — Prince–Dormand RK8(7) adaptive
+//                           (integrators::rk87_solve), exact AD Jacobian at
+//                           every stage, output exactly at the requested times.
+//   propagate_stm_rk87_ad  — same integrator, output at the integrator steps
+//                           (the files of `run_stm`).
 //
 //   propagate_stm_ad        — fixed-step RK4 + AD (simpler, kept for testing)
 //   propagate_stm           — fixed-step RK4 + FD (for comparison / debugging)
@@ -17,6 +19,7 @@
 // STM update: Φ̇ = A·Φ,  Φ(t₀,t₀) = I₃₀
 
 use crate::dual::Dual;
+use crate::integrators::{rk87_solve, Rk87Options, Rk87Stats};
 use std::io::Write;
 
 pub type Phi = [[f64; 30]; 30];
@@ -343,75 +346,183 @@ where
     (times, states, phis)
 }
 
-// ── RK7(8) Dormand-Prince Butcher tableau ────────────────────────────────────
-// (identical coefficients to integrators.rs::rk87 — reproduced here so stm.rs
-//  is self-contained and the trajectory integrator stays untouched)
+// ── Adaptive RK8(7) propagation of the state and the STM ─────────────────────
 
-#[rustfmt::skip]
-const DP_A: [[f64; 13]; 12] = [
-    [1./18., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.],
-    [1./48., 1./16., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.],
-    [1./32., 0., 3./32., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.],
-    [5./16., 0., -75./64., 75./64., 0., 0., 0., 0., 0., 0., 0., 0., 0.],
-    [3./80., 0., 0., 3./16., 3./20., 0., 0., 0., 0., 0., 0., 0., 0.],
-    [29443841./614563906., 0., 0., 77736538./692538347.,
-     -28693883./1125000000., 23124283./1800000000., 0., 0., 0., 0., 0., 0., 0.],
-    [16016141./946692911., 0., 0., 61564180./158732637.,
-     22789713./633445777., 545815736./2771057229., -180193667./1043307555.,
-     0., 0., 0., 0., 0., 0.],
-    [39632708./573591083., 0., 0., -433636366./683701615.,
-     -421739975./2616292301., 100302831./723423059., 790204164./839813087.,
-     800635310./3783071287., 0., 0., 0., 0., 0.],
-    [246121993./1340847787., 0., 0., -37695042795./15268766246.,
-     -309121744./1061227803., -12992083./490766935., 6005943493./2108947869.,
-     393006217./1396673457., 123872331./1001029789., 0., 0., 0., 0.],
-    [-1028468189./846180014., 0., 0., 8478235783./508512852.,
-     1311729495./1432422823., -10304129995./1701304382., -48777925059./3047939560.,
-     15336726248./1032824649., -45442868181./3398467696., 3065993473./597172653.,
-     0., 0., 0.],
-    [185892177./718116043., 0., 0., -3185094517./667107341.,
-     -477755414./1098053517., -703635378./230739211., 5731566787./1027545527.,
-     5232866602./850066563., -4093664535./808688257., 3962137247./1805957418.,
-     65686358./487910083., 0., 0.],
-    [403863854./491063109., 0., 0., -5068492393./434740067.,
-     -411421997./543043805., 652783627./914296604., 11173962825./925320556.,
-     -13158990841./6184727034., 3936647629./1978049680., -160528059./685178525.,
-     248638103./1413531060., 0., 0.],
-];
+/// ẋ = f(x, t) and A = ∂f/∂x from the same 30 dual evaluations: the real
+/// parts of the dual outputs are f, so no separate f64 call is needed.
+pub fn eval_with_jacobian_ad<FD>(x: &[f64; 30], t: f64, ode_dual: &FD) -> ([f64; 30], Phi)
+where
+    FD: Fn([Dual; 30], f64) -> [Dual; 30],
+{
+    let mut a = phi_zero();
+    let mut f = [0.0; 30];
+    let mut xd: [Dual; 30] = x.map(Dual::from_re);
+    for j in 0..30 {
+        xd[j].eps = 1.0;
+        let fd = ode_dual(xd, t);
+        for i in 0..30 { a[i][j] = fd[i].eps; }
+        if j == 0 { for i in 0..30 { f[i] = fd[i].re; } }
+        xd[j].eps = 0.0;
+    }
+    (f, a)
+}
 
-const DP_C: [f64; 12] = [
-    1./18., 1./12., 1./8., 5./16., 3./8., 59./400.,
-    93./200., 5490023248./9719169821., 13./20.,
-    1201146811./1299019798., 1., 1.,
-];
+/// Right-hand side of y = [x(30); Φ(900), row-major] with Φ̇ = A·Φ.
+fn stm_rhs<FD>(t: f64, y: &[f64], dy: &mut [f64], ode_dual: &FD)
+where
+    FD: Fn([Dual; 30], f64) -> [Dual; 30],
+{
+    let x: [f64; 30] = y[..30].try_into().unwrap();
+    let (f, a) = eval_with_jacobian_ad(&x, t, ode_dual);
+    dy[..30].copy_from_slice(&f);
+    mat_mul_flat(&a, &y[30..], 30, &mut dy[30..]);
+}
 
-const DP_B8: [f64; 13] = [
-    14005451./335480064., 0., 0., 0., 0.,
-    -59238493./1068277825., 181606767./758867731., 561292985./797845732.,
-    -1041891430./1371343529., 760417239./1151165299., 118820643./751138087.,
-    -528747749./2220607170., 1./4.,
-];
+/// out (30×m) = A (30×30) · b (30×m), all row-major.
+fn mat_mul_flat(a: &Phi, b: &[f64], m: usize, out: &mut [f64]) {
+    out[..30 * m].iter_mut().for_each(|v| *v = 0.0);
+    for i in 0..30 {
+        let row = &mut out[i * m..(i + 1) * m];
+        for k in 0..30 {
+            let aik = a[i][k];
+            if aik == 0.0 { continue; }
+            let bk = &b[k * m..(k + 1) * m];
+            for j in 0..m { row[j] += aik * bk[j]; }
+        }
+    }
+}
 
-const DP_B7: [f64; 13] = [
-    13451932./455176623., 0., 0., 0., 0.,
-    -808719846./976000145., 1757004468./5645159321., 656045339./265891186.,
-    -3867574721./1518517206., 465885868./322736535., 53011238./667516719.,
-    2./45., 0.,
-];
+/// Check that `t_eval` is non-empty, finite and monotonic, and return the
+/// distinct times after the first, which the integrator must land on.
+fn output_stops(t_eval: &[f64]) -> Result<Vec<f64>, String> {
+    let (&t0, rest) = t_eval.split_first().ok_or("t_eval is empty")?;
+    if t_eval.iter().any(|t| !t.is_finite()) { return Err("t_eval has a non-finite time".into()); }
+    let dir = rest.iter().map(|&t| t - t0).find(|&d| d != 0.0).map_or(1.0, f64::signum);
+    if t_eval.windows(2).any(|w| (w[1] - w[0]) * dir < 0.0) {
+        return Err("t_eval must be monotonic (all increasing or all decreasing)".into());
+    }
+    let mut stops: Vec<f64> = rest.to_vec();
+    stops.dedup();
+    stops.retain(|&t| t != t0);
+    Ok(stops)
+}
 
-// ── RK7(8) adaptive STM propagator ───────────────────────────────────────────
+/// Integrate `y0` with [`crate::dop853::dop853_solve`] and return y at every
+/// time of `t_eval` (the first is the initial time), from the dense output.
+/// `err_dim` leading components set the step.
+pub fn solve_at_times<F>(
+    f: F, y0: &[f64], t_eval: &[f64], err_dim: usize, opts: &Rk87Options,
+) -> Result<(Vec<Vec<f64>>, Rk87Stats), String>
+where
+    F: FnMut(f64, &[f64], &mut [f64]),
+{
+    output_stops(t_eval)?;
+    let mut out: Vec<Vec<f64>> = vec![Vec::new(); t_eval.len()];
+    let stats = crate::dop853::dop853_solve(f, t_eval[0], y0, t_eval, err_dim, opts,
+                                            |i, y| out[i] = y.to_vec())?;
+    Ok((out, stats))
+}
 
-/// Propagate state + STM with the **Dormand-Prince RK7(8) adaptive integrator**
-/// and exact AD Jacobian — the highest-accuracy option available.
+/// State at every time of `t_eval`, by adaptive DOP853 (f64 dynamics only).
+pub fn solve_state<F>(x0: [f64; 30], t_eval: &[f64], opts: &Rk87Options, ode: F)
+    -> Result<(Vec<[f64; 30]>, Rk87Stats), String>
+where
+    F: Fn([f64; 30], f64) -> [f64; 30],
+{
+    let rhs = |t: f64, y: &[f64], dy: &mut [f64]| dy.copy_from_slice(&ode(y.try_into().unwrap(), t));
+    let (ys, stats) = solve_at_times(rhs, &x0, t_eval, 30, opts)?;
+    Ok((ys.iter().map(|y| y[..30].try_into().unwrap()).collect(), stats))
+}
+
+/// State and STM Φ(t, t₀) at every time of `t_eval`, by adaptive DOP853 with
+/// the exact AD Jacobian at every stage.  Only the state sets the step.
+pub fn solve_stm<FD>(x0: [f64; 30], t_eval: &[f64], opts: &Rk87Options, ode_dual: FD)
+    -> Result<(Vec<[f64; 30]>, Vec<Phi>, Rk87Stats), String>
+where
+    FD: Fn([Dual; 30], f64) -> [Dual; 30],
+{
+    let mut y0 = vec![0.0; 930];
+    y0[..30].copy_from_slice(&x0);
+    for i in 0..30 { y0[30 + 31 * i] = 1.0; }
+    let rhs = |t: f64, y: &[f64], dy: &mut [f64]| stm_rhs(t, y, dy, &ode_dual);
+    let (ys, stats) = solve_at_times(rhs, &y0, t_eval, 30, opts)?;
+    let xs = ys.iter().map(|y| y[..30].try_into().unwrap()).collect();
+    let phis = ys.iter().map(|y| {
+        let mut p = phi_zero();
+        for i in 0..30 { p[i].copy_from_slice(&y[30 + 30 * i..60 + 30 * i]); }
+        p
+    }).collect();
+    Ok((xs, phis, stats))
+}
+
+/// State and augmented STM Φ_aug (row-major, (30+N)²) at every time of
+/// `t_eval`, for the augmented state z = [x; θ] with θ̇ = 0.
+pub fn solve_augmented<FD>(
+    x0: [f64; 30], theta: &[f64], t_eval: &[f64], opts: &Rk87Options, aug_ode_dual: FD,
+) -> Result<(Vec<[f64; 30]>, Vec<Vec<f64>>, Rk87Stats), String>
+where
+    FD: Fn(&[Dual], f64) -> Vec<Dual>,
+{
+    let n_theta = theta.len();
+    let mut y0 = vec![0.0; 930 + 30 * n_theta];
+    y0[..30].copy_from_slice(&x0);
+    for i in 0..30 { y0[30 + 31 * i] = 1.0; }
+    let rhs = |t: f64, y: &[f64], dy: &mut [f64]| {
+        let x: [f64; 30] = y[..30].try_into().unwrap();
+        let (f, a, b) = eval_aug_jacobian_ad(&x, theta, t, &aug_ode_dual);
+        dy[..30].copy_from_slice(&f);
+        mat_mul_flat(&a, &y[30..930], 30, &mut dy[30..930]);
+        if n_theta > 0 {
+            mat_mul_flat(&a, &y[930..], n_theta, &mut dy[930..]);
+            for i in 0..30 { for k in 0..n_theta { dy[930 + i * n_theta + k] += b[k][i]; } }
+        }
+    };
+    let (ys, stats) = solve_at_times(rhs, &y0, t_eval, 30, opts)?;
+    let xs = ys.iter().map(|y| y[..30].try_into().unwrap()).collect();
+    let phis = ys.iter().map(|y| {
+        let mut pxx = phi_zero();
+        for i in 0..30 { pxx[i].copy_from_slice(&y[30 + 30 * i..60 + 30 * i]); }
+        assemble_phi_aug(&pxx, &y[930..], n_theta)
+    }).collect();
+    Ok((xs, phis, stats))
+}
+
+/// Run `rk87_solve` from t0 to tf, keeping every `out_freq`-th accepted step
+/// and the last one (the output of the legacy propagators).
+fn solve_every_step<F>(f: F, y0: &[f64], t0: f64, tf: f64, tol: f64, out_freq: usize, label: &str)
+    -> (Vec<f64>, Vec<Vec<f64>>)
+where
+    F: FnMut(f64, &[f64], &mut [f64]),
+{
+    let out_freq = out_freq.max(1);
+    let mut times = vec![t0];
+    let mut ys = vec![y0.to_vec()];
+    let mut count = 0usize;
+    let result = rk87_solve(f, t0, y0, tf, &[], 30, &Rk87Options::from_tol(tol), |t, y, _| {
+        count += 1;
+        if count % out_freq == 0 || t == tf {
+            times.push(t);
+            ys.push(y.to_vec());
+        }
+    });
+    match result {
+        Ok(stats) => eprintln!("  {label}: {} accepted + {} rejected steps", stats.accepted, stats.rejected),
+        Err(e) => eprintln!("  {label}: {e}"),
+    }
+    (times, ys)
+}
+
+/// Propagate state + STM with the **adaptive Prince–Dormand RK8(7)** and the
+/// exact AD Jacobian at every stage (see [`rk87_solve`]).
 ///
-/// * `tol`      — relative tolerance (same semantics as `rk87`; e.g. 1e-12)
-/// * `out_freq` — record every `out_freq` *accepted* steps (1 = every step)
+/// * `tol`      — rtol = atol = `tol` on the state (as in `ic_input.txt`)
+/// * `out_freq` — record every `out_freq` *accepted* steps (1 = every step);
+///   the final time is always recorded
 ///
-/// The Jacobian A(x,t) is evaluated at all 13 Runge-Kutta stages per step.
-/// Step size is controlled by the 7th vs 8th order difference in x only
-/// (Phi error is not used for step control — standard practice).
+/// Step size is controlled by the state only.  `_ode` is kept for
+/// compatibility: ẋ comes from the real parts of the dual evaluations.  For
+/// output at chosen times use [`solve_stm`].
 ///
-/// Build the closures exactly as for `propagate_stm_ad`:
 /// ```rust,ignore
 /// let pd = promote_params::<Dual>(&params);
 /// let ode      = |x, t| hou_ode(x, t, &params);
@@ -423,7 +534,7 @@ pub fn propagate_stm_rk87_ad<F, FD>(
     t0:       f64,
     tf:       f64,
     tol:      f64,
-    ode:      F,
+    _ode:     F,
     ode_dual: FD,
     out_freq: usize,
 ) -> (Vec<f64>, Vec<[f64; 30]>, Vec<Phi>)
@@ -431,102 +542,17 @@ where
     F:  Fn([f64; 30], f64) -> [f64; 30],
     FD: Fn([Dual; 30], f64) -> [Dual; 30],
 {
-    const EPS: f64 = 5e-16;
-    const POW: f64 = 1.0 / 8.0;
-    let out_freq = out_freq.max(1);
-
-    let hmax = (tf - t0) / 2.5;
-    let mut h = ((tf - t0) / 50.0).min(0.1).min(hmax);
-
-    let mut t   = t0;
-    let mut x   = x0;
-    let mut phi = phi_eye();
-
-    let mut times  = vec![t];
-    let mut states = vec![x];
-    let mut phis   = vec![phi];
-    let mut n_accepted = 0usize;
-    let mut n_rejected = 0usize;
-
-    while t < tf {
-        if t + h > tf { h = tf - t; }
-
-        // ── Evaluate all 13 stages ────────────────────────────────────────────
-        let mut kx:  Vec<[f64; 30]> = vec![[0.0; 30]; 13];
-        let mut kphi: Vec<Phi>      = vec![phi_zero(); 13];
-
-        // Stage 0: at current (x, t)
-        kx[0]   = ode(x, t);
-        let a0  = jacobian_ad(&x, t, &ode_dual);
-        kphi[0] = phi_mul(&a0, &phi);
-
-        // Stages 1..12
-        for j in 1..=12_usize {
-            // Accumulate x and Φ at this sub-stage
-            let mut xj   = x;
-            let mut phij = phi;
-            for i in 0..j {
-                let a = DP_A[j - 1][i];
-                if a == 0.0 { continue; }
-                for k in 0..30 { xj[k] += h * a * kx[i][k]; }
-                for r in 0..30 { for c in 0..30 {
-                    phij[r][c] += h * a * kphi[i][r][c];
-                }}
-            }
-            let tj  = t + DP_C[j - 1] * h;
-            kx[j]   = ode(xj, tj);
-            let aj  = jacobian_ad(&xj, tj, &ode_dual);
-            kphi[j] = phi_mul(&aj, &phij);
-        }
-
-        // ── 7th and 8th order solutions ───────────────────────────────────────
-        let mut x7 = x; let mut x8 = x;
-        let mut p7 = phi; let mut p8 = phi;
-        for i in 0..13 {
-            let b7 = DP_B7[i]; let b8 = DP_B8[i];
-            if b7 == 0.0 && b8 == 0.0 { continue; }
-            for k in 0..30 {
-                x7[k] += h * b7 * kx[i][k];
-                x8[k] += h * b8 * kx[i][k];
-            }
-            for r in 0..30 { for c in 0..30 {
-                p7[r][c] += h * b7 * kphi[i][r][c];
-                p8[r][c] += h * b8 * kphi[i][r][c];
-            }}
-        }
-
-        // ── Error estimate (on x only — standard practice) ────────────────────
-        let err = (0..30).map(|k| (x8[k] - x7[k]).abs())
-                         .fold(0.0_f64, f64::max);
-        let tau = tol * (0..30).map(|k| x[k].abs()).fold(0.0_f64, f64::max);
-
-        if err <= tau {
-            x   = x7;
-            phi = p7;
-            t  += h;
-            n_accepted += 1;
-
-            if n_accepted % out_freq == 0 || (tf - t).abs() < 1e-14 * h {
-                times.push(t);
-                states.push(x);
-                phis.push(phi);
-            }
-        } else {
-            n_rejected += 1;
-        }
-
-        // ── Step-size update ──────────────────────────────────────────────────
-        let err_s = if err == 0.0 { 10.0 * EPS } else { err };
-        let tau_s = tau.max(tol * EPS);
-        h = hmax.min(0.9 * h * (tau_s / err_s).powf(POW));
-
-        if h.abs() <= EPS {
-            eprintln!("propagate_stm_rk87_ad: step size at machine precision");
-            break;
-        }
-    }
-
-    eprintln!("  rk87_stm: {} accepted + {} rejected steps", n_accepted, n_rejected);
+    let mut y0 = vec![0.0; 930];
+    y0[..30].copy_from_slice(&x0);
+    for i in 0..30 { y0[30 + 31 * i] = 1.0; }
+    let rhs = |t: f64, y: &[f64], dy: &mut [f64]| stm_rhs(t, y, dy, &ode_dual);
+    let (times, ys) = solve_every_step(rhs, &y0, t0, tf, tol, out_freq, "rk87_stm");
+    let states = ys.iter().map(|y| y[..30].try_into().unwrap()).collect();
+    let phis = ys.iter().map(|y| {
+        let mut p = phi_zero();
+        for i in 0..30 { p[i].copy_from_slice(&y[30 + 30 * i..60 + 30 * i]); }
+        p
+    }).collect();
     (times, states, phis)
 }
 
@@ -746,38 +772,42 @@ pub fn jacobian_aug_ad<FD>(
 where
     FD: Fn(&[Dual], f64) -> Vec<Dual>,
 {
-    let n_theta = theta.len();
-    let n_aug   = 30 + n_theta;
-
-    // Seed point: re-part is [x; theta], eps = 0 everywhere
-    let mut zd: Vec<Dual> = Vec::with_capacity(n_aug);
-    for &v in x.iter()     { zd.push(Dual::from_re(v)); }
-    for &v in theta.iter() { zd.push(Dual::from_re(v)); }
-
-    let mut a   = phi_zero();
-    let mut b   = vec![[0.0_f64; 30]; n_theta];
-
-    // Columns 0..30 → A
-    for j in 0..30 {
-        zd[j].eps = 1.0;
-        let fd = aug_ode_dual(&zd, t);
-        for i in 0..30 { a[i][j] = fd[i].eps; }
-        zd[j].eps = 0.0;
-    }
-    // Columns 30..30+N → B
-    for k in 0..n_theta {
-        zd[30 + k].eps = 1.0;
-        let fd = aug_ode_dual(&zd, t);
-        for i in 0..30 { b[k][i] = fd[i].eps; }
-        zd[30 + k].eps = 0.0;
-    }
+    let (_, a, b) = eval_aug_jacobian_ad(x, theta, t, aug_ode_dual);
     (a, b)
 }
 
-/// Propagate state + full augmented STM Φ_aug with RK7(8) adaptive.
+/// ẋ, A = ∂f/∂x and the columns `B[k]` = ∂f/∂θ_k from 30 + N dual calls of the
+/// augmented ODE (ẋ is the real part of the first).
+pub fn eval_aug_jacobian_ad<FD>(
+    x: &[f64; 30], theta: &[f64], t: f64, aug_ode_dual: &FD,
+) -> ([f64; 30], Phi, Vec<[f64; 30]>)
+where
+    FD: Fn(&[Dual], f64) -> Vec<Dual>,
+{
+    let n_theta = theta.len();
+    let mut zd: Vec<Dual> = x.iter().chain(theta).map(|&v| Dual::from_re(v)).collect();
+    let mut f = [0.0; 30];
+    let mut a = phi_zero();
+    let mut b = vec![[0.0_f64; 30]; n_theta];
+    for j in 0..30 + n_theta {
+        zd[j].eps = 1.0;
+        let fd = aug_ode_dual(&zd, t);
+        if j == 0 { for i in 0..30 { f[i] = fd[i].re; } }
+        if j < 30 {
+            for i in 0..30 { a[i][j] = fd[i].eps; }
+        } else {
+            for i in 0..30 { b[j - 30][i] = fd[i].eps; }
+        }
+        zd[j].eps = 0.0;
+    }
+    (f, a, b)
+}
+
+/// Propagate state + full augmented STM Φ_aug with adaptive RK8(7).
 ///
 /// Φ_aug is (30+N)×(30+N): top rows [Φ_xx | Φ_xθ] are propagated;
 /// bottom rows [0 | I_N] are trivial (θ̇ = 0) and restored at output.
+/// `_ode` is kept for compatibility (ẋ comes from the dual evaluations).
 ///
 /// # Returns
 /// `(times, x_states, phi_aug_flat_history)` where
@@ -789,7 +819,7 @@ pub fn propagate_augmented_rk87_ad<F, FD>(
     t0:           f64,
     tf:           f64,
     tol:          f64,
-    ode:          F,
+    _ode:         F,
     aug_ode_dual: FD,
     out_freq:     usize,
 ) -> (Vec<f64>, Vec<[f64; 30]>, Vec<Vec<f64>>)  // (times, states, phi_aug_flat)
@@ -797,119 +827,29 @@ where
     F:  Fn([f64; 30], f64) -> [f64; 30],
     FD: Fn(&[Dual], f64) -> Vec<Dual>,
 {
-    const EPS: f64 = 5e-16;
-    const POW: f64 = 1.0 / 8.0;
-    let n_theta  = theta0.len();
-    let n_aug    = 30 + n_theta;
-    let out_freq = out_freq.max(1);
-
-    let hmax = (tf - t0) / 2.5;
-    let mut h = ((tf - t0) / 50.0).min(0.1).min(hmax);
-
-    let mut t      = t0;
-    let mut x      = x0;
-    let theta      = theta0.clone();
-    let mut phi_xx = phi_eye();
-    let mut phi_xt = vec![0.0_f64; 30 * n_theta]; // Φ_xθ(t₀) = 0
-
-    let mut times   = vec![t];
-    let mut states  = vec![x];
-    let mut phi_aug_h = vec![assemble_phi_aug(&phi_xx, &phi_xt, n_theta)];
-
-    let mut n_accepted = 0usize;
-    let mut n_rejected = 0usize;
-
-    while t < tf {
-        if t + h > tf { h = tf - t; }
-
-        let mut kx   = vec![[0.0_f64; 30]; 13];
-        let mut kphi = vec![phi_zero(); 13];
-        let mut kpxt = vec![vec![0.0_f64; 30 * n_theta]; 13];
-
-        // Stage 0
-        kx[0] = ode(x, t);
-        let (a0, b0) = jacobian_aug_ad(&x, &theta, t, &aug_ode_dual);
-        kphi[0] = phi_mul(&a0, &phi_xx);
-        kpxt[0] = phi_xt_dot(&a0, &b0, &phi_xt, n_theta);
-
-        // Stages 1..12
-        for j in 1..=12_usize {
-            let mut xj   = x;
-            let mut phij = phi_xx;
-            let mut pxtj = phi_xt.clone();
-            for i in 0..j {
-                let a = DP_A[j - 1][i];
-                if a == 0.0 { continue; }
-                for k in 0..30 { xj[k] += h * a * kx[i][k]; }
-                for r in 0..30 { for c in 0..30 { phij[r][c] += h * a * kphi[i][r][c]; }}
-                for q in 0..(30 * n_theta) { pxtj[q] += h * a * kpxt[i][q]; }
-            }
-            let tj = t + DP_C[j - 1] * h;
-            kx[j] = ode(xj, tj);
-            let (aj, bj) = jacobian_aug_ad(&xj, &theta, tj, &aug_ode_dual);
-            kphi[j] = phi_mul(&aj, &phij);
-            kpxt[j] = phi_xt_dot(&aj, &bj, &pxtj, n_theta);
+    let n_theta = theta0.len();
+    let mut y0 = vec![0.0; 930 + 30 * n_theta];
+    y0[..30].copy_from_slice(&x0);
+    for i in 0..30 { y0[30 + 31 * i] = 1.0; }
+    let rhs = |t: f64, y: &[f64], dy: &mut [f64]| {
+        let x: [f64; 30] = y[..30].try_into().unwrap();
+        let (f, a, b) = eval_aug_jacobian_ad(&x, &theta0, t, &aug_ode_dual);
+        dy[..30].copy_from_slice(&f);
+        mat_mul_flat(&a, &y[30..930], 30, &mut dy[30..930]);
+        if n_theta > 0 {
+            mat_mul_flat(&a, &y[930..], n_theta, &mut dy[930..]);
+            for i in 0..30 { for k in 0..n_theta { dy[930 + i * n_theta + k] += b[k][i]; } }
         }
-
-        // 7th order solution
-        let mut x7   = x;
-        let mut p7   = phi_xx;
-        let mut pxt7 = phi_xt.clone();
-        for i in 0..13 {
-            let b7 = DP_B7[i];
-            if b7 == 0.0 { continue; }
-            for k in 0..30 { x7[k] += h * b7 * kx[i][k]; }
-            for r in 0..30 { for c in 0..30 { p7[r][c] += h * b7 * kphi[i][r][c]; }}
-            for q in 0..(30 * n_theta) { pxt7[q] += h * b7 * kpxt[i][q]; }
-        }
-
-        // 8th order (error estimate on x only)
-        let mut x8 = x;
-        for i in 0..13 {
-            let b8 = DP_B8[i]; if b8 == 0.0 { continue; }
-            for k in 0..30 { x8[k] += h * b8 * kx[i][k]; }
-        }
-
-        let err = (0..30).map(|k| (x8[k] - x7[k]).abs()).fold(0.0_f64, f64::max);
-        let tau = tol * (0..30).map(|k| x[k].abs()).fold(0.0_f64, f64::max);
-
-        if err <= tau {
-            x      = x7;
-            phi_xx = p7;
-            phi_xt = pxt7;
-            t     += h;
-            n_accepted += 1;
-            if n_accepted % out_freq == 0 || (tf - t).abs() < 1e-14 * h {
-                times.push(t);
-                states.push(x);
-                phi_aug_h.push(assemble_phi_aug(&phi_xx, &phi_xt, n_theta));
-            }
-        } else {
-            n_rejected += 1;
-        }
-
-        let err_s = if err == 0.0 { 10.0 * EPS } else { err };
-        let tau_s = tau.max(tol * EPS);
-        h = hmax.min(0.9 * h * (tau_s / err_s).powf(POW));
-        if h.abs() <= EPS {
-            eprintln!("propagate_augmented_rk87_ad: step size at machine precision");
-            break;
-        }
-    }
-    eprintln!("  rk87_aug: {} accepted + {} rejected steps, N_aug={}", n_accepted, n_rejected, n_aug);
-    (times, states, phi_aug_h)
-}
-
-/// Φ̇_xθ = A · Φ_xθ + B  (flattened, row-major by state index).
-fn phi_xt_dot(a: &Phi, b_cols: &[[f64; 30]], phi_xt: &[f64], n_theta: usize) -> Vec<f64> {
-    let mut out = vec![0.0_f64; 30 * n_theta];
-    for i in 0..30 {
-        for k in 0..n_theta {
-            let apxt: f64 = (0..30).map(|j| a[i][j] * phi_xt[j * n_theta + k]).sum();
-            out[i * n_theta + k] = apxt + b_cols[k][i];
-        }
-    }
-    out
+    };
+    let label = format!("rk87_aug (N_aug = {})", 30 + n_theta);
+    let (times, ys) = solve_every_step(rhs, &y0, t0, tf, tol, out_freq, &label);
+    let states = ys.iter().map(|y| y[..30].try_into().unwrap()).collect();
+    let phis = ys.iter().map(|y| {
+        let mut pxx = phi_zero();
+        for i in 0..30 { pxx[i].copy_from_slice(&y[30 + 30 * i..60 + 30 * i]); }
+        assemble_phi_aug(&pxx, &y[930..], n_theta)
+    }).collect();
+    (times, states, phis)
 }
 
 /// Assemble the full (30+N)×(30+N) Φ_aug from Φ_xx and Φ_xθ.
@@ -946,14 +886,10 @@ where
     let n_theta = theta.len();
     let n_aug   = 30 + n_theta;
 
-    // zdot (re-parts of aug_ode_dual at eps=0)
-    let zd: Vec<Dual> = x.iter().chain(theta.iter())
-        .map(|&v| Dual::from_re(v)).collect();
-    let zdot_dual = aug_ode_dual(&zd, t);
-    let zdot: Vec<f64> = zdot_dual.iter().map(|d| d.re).collect();
-
-    // Jacobians A and B
-    let (a, b_cols) = jacobian_aug_ad(x, theta, t, aug_ode_dual);
+    // ż = [ẋ; 0] and the Jacobians A and B
+    let (f, a, b_cols) = eval_aug_jacobian_ad(x, theta, t, aug_ode_dual);
+    let mut zdot = f.to_vec();
+    zdot.resize(n_aug, 0.0);
 
     // Assemble A_aug (n_aug × n_aug, row-major)
     let mut a_aug = vec![0.0_f64; n_aug * n_aug];
@@ -1061,6 +997,126 @@ mod tests {
         let max_err = (0..30).flat_map(|i| (0..30).map(move |j| (jac[i][j] - exact[i][j]).abs()))
                              .fold(0.0_f64, f64::max);
         assert!(max_err < 1e-14, "AD error = {max_err:.2e}  (should be ~machine eps)");
+    }
+
+    /// Ellipsoid binary (order 2) in a slightly eccentric, inclined orbit with
+    /// tilted, spinning bodies: every block of the dynamics is non-trivial.
+    fn binary() -> (crate::types::Params, [f64; 30]) {
+        use crate::coefficients::{a_calc, b_calc, tk_calc};
+        use crate::inertia::ell_mass_params_met;
+        use crate::math3::{diag, mat_mul};
+        let (ia, ta) = ell_mass_params_met(2, 2, 2.2e12, 420.0, 400.0, 380.0);
+        let (ib, tb) = ell_mass_params_met(2, 2, 2.2e12, 100.0, 80.0, 66.0);
+        let (ma, mb) = (ta.get(0, 0, 0), tb.get(0, 0, 0));
+        let mut p = crate::types::Params {
+            g: 6.674e-20, m: ma * mb / (ma + mb), nu: mb / (ma + mb),
+            ta, tb, ia: diag(ia), ib: diag(ib),
+            n: 2, tk: tk_calc(2).into(), a: a_calc(2).into(), b: b_calc(2).into(),
+            flyby_toggle: 0, helio_toggle: 0, sg_toggle: 0, tt_toggle: 0,
+            mplanet: 0.0, a_hyp: -1.0, e_hyp: 1.5, i_hyp: 0.0, raan_hyp: 0.0,
+            om_hyp: 0.0, tau_hyp: 0.0, n_hyp: 0.0, msolar: 0.0,
+            a_helio: 1.0, e_helio: 0.0, i_helio: 0.0, raan_helio: 0.0,
+            om_helio: 0.0, tau_helio: 0.0, n_helio: 0.0,
+            sol_rad: 0.0, au_def: 1.496e8, mean_motion: 0.0,
+            love1: 0.0, love2: 0.0, refrad1: 1.0, refrad2: 1.0,
+            rho_a: 1e12, rho_b: 1e12, eps1: 0.0, eps2: 0.0,
+            ida: [[0.0; 3]; 3], idb: [[0.0; 3]; 3], msun: 2e30,
+        };
+        p.compute_lgvi_inertia();
+        let rot = |axis: usize, a: f64| {
+            let (s, c) = a.sin_cos();
+            let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+            let mut m = crate::math3::IDENTITY;
+            m[i][i] = c; m[i][j] = -s; m[j][i] = s; m[j][j] = c;
+            m
+        };
+        let c = mat_mul(rot(2, 0.25), rot(0, 0.1));
+        let mut x = [0.0; 30];
+        x[..12].copy_from_slice(&[1.2, 0.05, 0.02, -1e-6, 1.6e-4, 1e-5,
+                                  1e-6, -2e-6, 7.7e-4, 2e-6, 1e-6, 1.5e-4]);
+        x[12] = 1.0; x[16] = 1.0; x[20] = 1.0;
+        for r in 0..3 { x[21 + 3 * r..24 + 3 * r].copy_from_slice(&c[r]); }
+        (p, x)
+    }
+
+    #[test]
+    fn rk87_solve_lands_on_stops_both_directions() {
+        // y'' = −y, y(0) = 1, y'(0) = 0  →  y = cos t.
+        let f = |_t: f64, y: &[f64], dy: &mut [f64]| { dy[0] = y[1]; dy[1] = -y[0]; };
+        let opts = Rk87Options { rtol: 1e-13, atol: 1e-13, ..Default::default() };
+        for (t_eval, sign) in [(vec![0.0, 0.3, 0.3, 2.0, 7.5], 1.0), (vec![0.0, -1.0, -4.0], -1.0)] {
+            let (ys, stats) = solve_at_times(f, &[1.0, 0.0], &t_eval, 2, &opts).unwrap();
+            assert_eq!(ys.len(), t_eval.len());
+            assert!(stats.accepted > 3, "{sign}: {stats:?}");
+            for (y, &t) in ys.iter().zip(&t_eval) {
+                assert!((y[0] - t.cos()).abs() < 1e-11, "t = {t}: {} vs {}", y[0], t.cos());
+                assert!((y[1] + t.sin()).abs() < 1e-11, "t = {t}");
+            }
+        }
+        assert!(solve_at_times(f, &[1.0, 0.0], &[0.0, 2.0, 1.0], 2, &opts).is_err());
+    }
+
+    #[test]
+    fn solve_stm_matches_finite_differences_of_solve_state() {
+        use crate::dynamics::hou_ode;
+        use crate::types::promote_params;
+        let (p, x0) = binary();
+        let pd = promote_params::<Dual>(&p);
+        let t_eval = [0.0, 1800.0, 5400.0];
+        let opts = Rk87Options { rtol: 1e-13, atol: 1e-13, ..Default::default() };
+        let (xs, phis, _) = solve_stm(x0, &t_eval, &opts, |x, t| hou_ode(x, t, &pd)).unwrap();
+        let (xs_f64, _) = solve_state(x0, &t_eval, &opts, |x, t| hou_ode(x, t, &p)).unwrap();
+        for k in 0..3 { for i in 0..30 { assert!((xs[k][i] - xs_f64[k][i]).abs() < 1e-11); } }
+
+        // Columns of Φ at the last time against central differences.
+        for (j, h) in [(0usize, 1e-5), (4, 1e-9), (8, 1e-9), (10, 1e-9)] {
+            let shifted = |s: f64| {
+                let mut x = x0; x[j] += s;
+                solve_state(x, &t_eval, &opts, |x, t| hou_ode(x, t, &p)).unwrap().0[2]
+            };
+            let (up, down) = (shifted(h), shifted(-h));
+            for i in 0..12 {
+                let fd = (up[i] - down[i]) / (2.0 * h);
+                let col_scale = (0..12).map(|r| phis[2][r][j].abs()).fold(0.0_f64, f64::max);
+                assert!((phis[2][i][j] - fd).abs() < 1e-5 * col_scale,
+                        "Φ[{i}][{j}] = {:.6e}, FD {fd:.6e}", phis[2][i][j]);
+            }
+        }
+    }
+
+    #[test]
+    fn solve_augmented_matches_finite_differences_in_theta() {
+        use crate::dynamics::{augmented_ode, hou_ode};
+        use crate::math3::{add_m, diag};
+        use crate::types::promote_params;
+        let (p, x0) = binary();
+        let pd = promote_params::<Dual>(&p);
+        let idx = [(2usize, 0usize, 0usize), (0, 0, 2)];
+        let theta: Vec<f64> = idx.iter().map(|&(i, j, k)| p.tb.get(i, j, k)).collect();
+        let t_eval = [0.0, 3600.0];
+        let opts = Rk87Options { rtol: 1e-13, atol: 1e-13, ..Default::default() };
+        let (_, phis, _) = solve_augmented(x0, &theta, &t_eval, &opts,
+            |z: &[Dual], t: f64| augmented_ode(z, t, &pd, &[], &idx)).unwrap();
+        let n_aug = 32;
+        // ∂x(t)/∂T_200 of the secondary: T_200 enters I_yy and I_zz.
+        let h = 1e-6 * theta[0];
+        let shifted = |s: f64| {
+            let mut q = p.clone();
+            q.tb.set(2, 0, 0, theta[0] + s);
+            q.ib = add_m(q.ib, diag([0.0, s, s]));
+            solve_state(x0, &t_eval, &opts, |x, t| hou_ode(x, t, &q)).unwrap().0[1]
+        };
+        let (up, down) = (shifted(h), shifted(-h));
+        let col: Vec<f64> = (0..12).map(|i| phis[1][i * n_aug + 30]).collect();
+        let scale = col.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(scale > 0.0);
+        for i in 0..12 {
+            let fd = (up[i] - down[i]) / (2.0 * h);
+            assert!((col[i] - fd).abs() < 1e-5 * scale, "∂x[{i}]/∂T_200 = {:.6e}, FD {fd:.6e}", col[i]);
+        }
+        // Bottom rows are [0 | I].
+        assert_eq!(phis[1][30 * n_aug + 30], 1.0);
+        assert_eq!(phis[1][31 * n_aug + 0], 0.0);
     }
 
     #[test]

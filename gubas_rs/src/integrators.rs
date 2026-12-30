@@ -11,7 +11,7 @@
 //! |---|---|---|---|
 //! | [`rk4_stack`] | Classical RK4 | fixed | 4 ODE evaluations/step |
 //! | [`abm`] | Adams-Bashforth-Moulton 4th order | fixed | 3-step RK4 bootstrap |
-//! | [`rk87`] | Dormand-Prince 7(8) | adaptive | inf-norm error control |
+//! | [`rk87`] | Prince-Dormand 8(7) | adaptive | mixed rtol/atol error control, see [`rk87_solve`] |
 //! | [`lgvi_integ`] | Lie Group Variational Integrator | fixed | SO(3)-preserving |
 
 use std::fs::{self, File};
@@ -19,7 +19,7 @@ use std::io::{BufWriter, Write};
 
 use crate::dynamics::hou_ode;
 use crate::lgvi::{hamiltonian_map, map_potential_partials_lgvi};
-use crate::math3::{inf_norm_30, state_add_scaled, state_combine};
+use crate::math3::{state_add_scaled, state_combine};
 use crate::orbit::{kepler, kepler2cart};
 use crate::types::Params;
 
@@ -46,9 +46,12 @@ fn open_bw(path: &str) -> Bw {
     BufWriter::new(File::create(path).expect(path))
 }
 
+/// Create the output folders if they are missing.  They are not deleted and
+/// recreated: on a synced folder (OneDrive, Dropbox) that makes the client
+/// rename the new folder ("output_t 2") and then drop the original.  Every
+/// output file is truncated when it is opened, so nothing stale is read.
 fn recreate(dirs: &[&str]) {
     for &d in dirs {
-        let _ = fs::remove_dir_all(d);
         fs::create_dir_all(d).expect(d);
     }
 }
@@ -67,8 +70,38 @@ fn solar_pos(p: &Params, t: f64) -> [f64; 6] {
 
 // ── RK4 (fixed step) ──────────────────────────────────────────────────────────
 
+/// Number of fixed steps of size `h` that cover [t0, tf]: the last one is
+/// shortened to end on tf, and a remainder below 1e-9·h is not a step.
+pub fn fixed_step_count(t0: f64, tf: f64, h: f64) -> usize {
+    assert!(h > 0.0 && h.is_finite(), "the fixed time step must be positive, got {h}");
+    let span = tf - t0;
+    if span <= 0.0 { return 0; }
+    let n = (span / h).floor();
+    (if span - n * h > 1e-9 * h { n + 1.0 } else { n }) as usize
+}
+
+/// Time after `k` of the `n` fixed steps: t0 + k·h, exactly tf after the last.
+fn fixed_step_time(t0: f64, tf: f64, h: f64, k: usize, n: usize) -> f64 {
+    if k == n { tf } else { t0 + k as f64 * h }
+}
+
+/// One classical RK4 step of size `h` from (t, x).
+fn rk4_step(x: [f64; 30], t: f64, h: f64, params: &Params) -> [f64; 30] {
+    let k1 = hou_ode(x, t, params);
+    let k2 = hou_ode(state_add_scaled(x, h / 2.0, k1), t + h / 2.0, params);
+    let k3 = hou_ode(state_add_scaled(x, h / 2.0, k2), t + h / 2.0, params);
+    let k4 = hou_ode(state_add_scaled(x, h, k3), t + h, params);
+    state_combine(x, &[(&k1, h / 6.0), (&k2, h / 3.0), (&k3, h / 3.0), (&k4, h / 6.0)])
+}
+
+/// Write the perturber positions at `t` when their toggles are on.
+fn write_perturbers(hf: &mut Bw, sunf: &mut Bw, params: &Params, t: f64) {
+    if params.flyby_toggle == 1 { w6(hf, &flyby_pos(params, t)); }
+    if params.helio_toggle == 1 { w6(sunf, &solar_pos(params, t)); }
+}
+
 /// Fixed-step 4th-order Runge-Kutta integrator.
-/// Mirrors `void rk4_stack(...)`.
+/// Mirrors `void rk4_stack(...)`.  The last step is shortened to end on `tf`.
 pub fn rk4_stack(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
     recreate(&["output_t", "output_x", "output_h", "output_sun"]);
     let mut tf_  = open_bw("output_t/t_out.bin");
@@ -76,27 +109,17 @@ pub fn rk4_stack(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
     let mut hf   = open_bw("output_h/h_out.bin");
     let mut sunf = open_bw("output_sun/sun_out.bin");
 
-    let mut t = t0;
     let mut x = x0;
+    wt(&mut tf_, t0);  wx(&mut xf, &x);
+    write_perturbers(&mut hf, &mut sunf, params, t0);
 
-    // Initial record
-    wt(&mut tf_, t);  wx(&mut xf, &x);
-    if params.flyby_toggle == 1 { w6(&mut hf, &flyby_pos(params, t)); }
-    if params.helio_toggle == 1 { w6(&mut sunf, &solar_pos(params, t)); }
-
-    while t < tf {
-        let t_cur = t;
-        let k1 = hou_ode(x, t_cur,           params);
-        let k2 = hou_ode(state_add_scaled(x, h/2.0, k1), t_cur + h/2.0, params);
-        let k3 = hou_ode(state_add_scaled(x, h/2.0, k2), t_cur + h/2.0, params);
-        let k4 = hou_ode(state_add_scaled(x, h,     k3), t_cur + h,      params);
-
-        x = state_combine(x, &[(&k1, h/6.0), (&k2, h/3.0), (&k3, h/3.0), (&k4, h/6.0)]);
-        t += h;
-
+    let n = fixed_step_count(t0, tf, h);
+    for k in 1..=n {
+        let t_cur = fixed_step_time(t0, tf, h, k - 1, n);
+        let t     = fixed_step_time(t0, tf, h, k, n);
+        x = rk4_step(x, t_cur, t - t_cur, params);
         wt(&mut tf_, t);  wx(&mut xf, &x);
-        if params.flyby_toggle  == 1 { w6(&mut hf,   &flyby_pos(params, t_cur)); }
-        if params.helio_toggle  == 1 { w6(&mut sunf,  &solar_pos(params, t_cur)); }
+        write_perturbers(&mut hf, &mut sunf, params, t);
     }
 }
 
@@ -104,6 +127,9 @@ pub fn rk4_stack(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
 
 /// 4th-order Adams-Bashforth-Moulton predictor-corrector.
 /// First 3 steps are bootstrapped with RK4.  Mirrors `void ABM(...)`.
+///
+/// The multistep formulas need equal steps, so the run stops at the last
+/// multiple of `h` that does not pass `tf`.
 pub fn abm(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
     recreate(&["output_t", "output_x", "output_h", "output_sun"]);
     let mut tf_  = open_bw("output_t/t_out.bin");
@@ -111,47 +137,20 @@ pub fn abm(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
     let mut hf   = open_bw("output_h/h_out.bin");
     let mut sunf = open_bw("output_sun/sun_out.bin");
 
-    let mut t = t0;
     let mut x = x0;
+    wt(&mut tf_, t0);  wx(&mut xf, &x);
+    write_perturbers(&mut hf, &mut sunf, params, t0);
 
-    wt(&mut tf_, t);  wx(&mut xf, &x);
-    if params.flyby_toggle == 1 { w6(&mut hf, &flyby_pos(params, t)); }
-    if params.helio_toggle == 1 { w6(&mut sunf, &solar_pos(params, t)); }
-
-    // History ring: (t, x, f) for the three most-recent past steps
-    // history[0] = most-recent, history[1] = one older, history[2] = oldest
+    // hist_f[0] = f at the previous step, [1] two steps back, [2] three back.
     let mut hist_f: [[f64; 30]; 3] = [[0.0; 30]; 3];
-    let mut hist_t: [f64; 3]       = [0.0; 3];
-    let mut steps: usize = 0; // how many steps have been taken
-
-    while t < tf {
-        if steps < 3 {
+    let n = ((tf - t0) / h * (1.0 + 1e-12)).floor().max(0.0) as usize;
+    for k in 0..n {
+        let t_cur = t0 + k as f64 * h;
+        let f0 = hou_ode(x, t_cur, params);
+        x = if k < 3 {
             // Bootstrap with RK4
-            let t_cur = t;
-            let k1 = hou_ode(x, t_cur,           params);
-            let k2 = hou_ode(state_add_scaled(x, h/2.0, k1), t_cur + h/2.0, params);
-            let k3 = hou_ode(state_add_scaled(x, h/2.0, k2), t_cur + h/2.0, params);
-            let k4 = hou_ode(state_add_scaled(x, h,     k3), t_cur + h,      params);
-
-            // Cache f0 for ABM history (f at current t)
-            let f_cur = k1; // k1 = ode(x, t)
-            // Shift history
-            hist_f[2] = hist_f[1];  hist_t[2] = hist_t[1];
-            hist_f[1] = hist_f[0];  hist_t[1] = hist_t[0];
-            hist_f[0] = f_cur;      hist_t[0] = t_cur;
-
-            x = state_combine(x, &[(&k1, h/6.0), (&k2, h/3.0), (&k3, h/3.0), (&k4, h/6.0)]);
-            t += h;
-            steps += 1;
-
-            wt(&mut tf_, t);  wx(&mut xf, &x);
-            if params.flyby_toggle  == 1 { w6(&mut hf,   &flyby_pos(params, t_cur)); }
-            if params.helio_toggle  == 1 { w6(&mut sunf,  &solar_pos(params, t_cur)); }
+            rk4_step(x, t_cur, h, params)
         } else {
-            // Adams-Bashforth-Moulton predictor-corrector
-            let t_cur = t;
-            let f0 = hou_ode(x, t_cur, params);
-
             // Predictor (4-step Adams-Bashforth)
             let y_pred = state_combine(x, &[
                 (&f0,        h * 55.0 / 24.0),
@@ -159,27 +158,19 @@ pub fn abm(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
                 (&hist_f[1], h *  37.0 / 24.0),
                 (&hist_f[2], h *  -9.0 / 24.0),
             ]);
-
             // Corrector (4-step Adams-Moulton)
             let fp = hou_ode(y_pred, t_cur + h, params);
-            x = state_combine(x, &[
+            state_combine(x, &[
                 (&fp,        h *  9.0 / 24.0),
                 (&f0,        h * 19.0 / 24.0),
                 (&hist_f[0], h * -5.0 / 24.0),
                 (&hist_f[1], h *  1.0 / 24.0),
-            ]);
-            t += h;
-            steps += 1;
-
-            // Shift history (f0 becomes most-recent)
-            hist_f[2] = hist_f[1];  hist_t[2] = hist_t[1];
-            hist_f[1] = hist_f[0];  hist_t[1] = hist_t[0];
-            hist_f[0] = f0;         hist_t[0] = t_cur;
-
-            wt(&mut tf_, t);  wx(&mut xf, &x);
-            if params.flyby_toggle  == 1 { w6(&mut hf,   &flyby_pos(params, t_cur)); }
-            if params.helio_toggle  == 1 { w6(&mut sunf,  &solar_pos(params, t_cur)); }
-        }
+            ])
+        };
+        hist_f = [f0, hist_f[0], hist_f[1]];
+        let t = t0 + (k + 1) as f64 * h;
+        wt(&mut tf_, t);  wx(&mut xf, &x);
+        write_perturbers(&mut hf, &mut sunf, params, t);
     }
 }
 
@@ -256,74 +247,166 @@ const B7: [f64; 13] = [
     2./45., 0.,
 ];
 
-/// Dormand-Prince RK 7(8) adaptive integrator.
-/// Mirrors `void rk87(...)`.
-pub fn rk87(t0: f64, tf: f64, x0: [f64; 30], rel_tol: f64, params: &Params) {
+/// Options of the adaptive RK8(7) integrator [`rk87_solve`].
+#[derive(Clone, Copy, Debug)]
+pub struct Rk87Options {
+    /// Relative tolerance on each controlled component.
+    pub rtol: f64,
+    /// Absolute tolerance on each controlled component (state units).
+    pub atol: f64,
+    /// First trial step (s); estimated from the initial derivative if `None`.
+    pub h0: Option<f64>,
+    /// Largest step (s).
+    pub hmax: f64,
+    /// Give up after this many attempted steps.
+    pub max_steps: usize,
+}
+
+impl Default for Rk87Options {
+    fn default() -> Self {
+        Self { rtol: 1e-12, atol: 1e-12, h0: None, hmax: f64::INFINITY, max_steps: 10_000_000 }
+    }
+}
+
+impl Rk87Options {
+    /// The tolerances of the legacy `tol` input (`ic_input.txt`): rtol = atol = tol.
+    pub fn from_tol(tol: f64) -> Self { Self { rtol: tol, atol: tol, ..Self::default() } }
+}
+
+/// Counters of one [`rk87_solve`] run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rk87Stats {
+    pub accepted: usize,
+    pub rejected: usize,
+    pub rhs_evals: usize,
+}
+
+/// Adaptive Prince–Dormand RK8(7)13M integration of y' = f(t, y).
+///
+/// * `f(t, y, dy)` writes the derivative into `dy`.
+/// * Integrates from `t0` to `tf` (forward or backward) and lands exactly on
+///   every time in `stops` (same direction, between `t0` and `tf`).
+/// * The error of the first `err_dim` components is controlled with
+///   `|y8 − y7|_i ≤ atol + rtol·max(|y_i|, |y8_i|)`; the others (an STM, say)
+///   ride along.  The 8th-order solution is kept (local extrapolation).
+/// * `on_step(t, y, at_stop)` is called after every accepted step.
+pub fn rk87_solve<F, S>(
+    mut f: F, t0: f64, y0: &[f64], tf: f64, stops: &[f64], err_dim: usize,
+    opts: &Rk87Options, mut on_step: S,
+) -> Result<Rk87Stats, String>
+where
+    F: FnMut(f64, &[f64], &mut [f64]),
+    S: FnMut(f64, &[f64], bool),
+{
+    let n = y0.len();
+    let err_dim = err_dim.min(n);
+    let dir = if tf >= t0 { 1.0 } else { -1.0 };
+    let mut stats = Rk87Stats::default();
+    if !(opts.rtol >= 0.0 && opts.atol >= 0.0 && opts.rtol + opts.atol > 0.0) {
+        return Err(format!("tolerances must be non-negative and not both zero (rtol {}, atol {})", opts.rtol, opts.atol));
+    }
+    if !t0.is_finite() || !tf.is_finite() {
+        return Err("start and end times must be finite".into());
+    }
+    if tf == t0 { return Ok(stats); }
+
+    let mut t = t0;
+    let mut y = y0.to_vec();
+    let mut k = vec![vec![0.0; n]; 13];
+    let mut ys = vec![0.0; n];
+    let mut y8 = vec![0.0; n];
+    f(t, &y, &mut k[0]);
+    stats.rhs_evals += 1;
+
+    let scale = |a: f64, b: f64| opts.atol + opts.rtol * a.abs().max(b.abs());
+    let span = (tf - t0).abs();
+    let mut h = match opts.h0 {
+        Some(h0) => h0.abs(),
+        None => {
+            let d0 = (0..err_dim).map(|i| y[i].abs() / scale(y[i], y[i])).fold(0.0, f64::max);
+            let d1 = (0..err_dim).map(|i| k[0][i].abs() / scale(y[i], y[i])).fold(0.0, f64::max);
+            if d0 < 1e-5 || d1 < 1e-5 { 1e-6 * span.max(1.0) } else { 0.01 * d0 / d1 }
+        }
+    }.min(opts.hmax).min(span).max(1e-12 * span);
+
+    let mut next_stop = stops.iter().position(|&s| (s - t0) * dir > 0.0).unwrap_or(stops.len());
+    while (tf - t) * dir > 0.0 {
+        if stats.accepted + stats.rejected >= opts.max_steps {
+            return Err(format!("rk87: {} steps reached at t = {t}", opts.max_steps));
+        }
+        let target = if next_stop < stops.len() && (stops[next_stop] - tf) * dir < 0.0 { stops[next_stop] } else { tf };
+        let to_target = (target - t) * dir;
+        let (hh, lands) = if h >= to_target * (1.0 - 1e-12) { (to_target, true) } else { (h, false) };
+        let hs = hh * dir;
+
+        for j in 1..13 {
+            ys.copy_from_slice(&y);
+            for i in 0..j {
+                let a = STAGE_A[j - 1][i];
+                if a != 0.0 { for q in 0..n { ys[q] += hs * a * k[i][q]; } }
+            }
+            f(t + C_NODES[j - 1] * hs, &ys, &mut k[j]);
+        }
+        stats.rhs_evals += 12;
+
+        y8.copy_from_slice(&y);
+        for i in 0..13 {
+            let b8 = B8[i];
+            if b8 != 0.0 { for q in 0..n { y8[q] += hs * b8 * k[i][q]; } }
+        }
+        let mut err = 0.0_f64;
+        for q in 0..err_dim {
+            let mut d = 0.0;
+            for i in 0..13 { d += (B8[i] - B7[i]) * k[i][q]; }
+            err = err.max((hs * d).abs() / scale(y[q], y8[q]));
+        }
+        if !err.is_finite() {
+            return Err(format!("rk87: non-finite state or error estimate at t = {t}"));
+        }
+
+        if err <= 1.0 {
+            t = if lands { target } else { t + hs };
+            std::mem::swap(&mut y, &mut y8);
+            stats.accepted += 1;
+            let at_stop = lands && next_stop < stops.len() && target == stops[next_stop];
+            if at_stop { next_stop += 1; }
+            on_step(t, &y, at_stop);
+            if (tf - t) * dir > 0.0 {
+                f(t, &y, &mut k[0]);
+                stats.rhs_evals += 1;
+            }
+            let fac = if err == 0.0 { 5.0 } else { (0.9 * err.powf(-1.0 / 8.0)).clamp(0.2, 5.0) };
+            // A step cut short to land on a stop says nothing about the next one.
+            h = if lands { h.max(hh * fac) } else { hh * fac };
+        } else {
+            stats.rejected += 1;
+            h = hh * (0.9 * err.powf(-1.0 / 8.0)).clamp(0.2, 1.0);
+        }
+        h = h.min(opts.hmax);
+        if h <= 4.0 * f64::EPSILON * t.abs().max(span) {
+            return Err(format!("rk87: step size underflow at t = {t}"));
+        }
+    }
+    Ok(stats)
+}
+
+/// Prince–Dormand RK8(7) adaptive integrator, writing every accepted step.
+/// Mirrors `void rk87(...)`, with the shared [`rk87_solve`] (rtol = atol = `tol`).
+pub fn rk87(t0: f64, tf: f64, x0: [f64; 30], tol: f64, params: &Params) {
     recreate(&["output_t", "output_x"]);
     let mut tf_ = open_bw("output_t/t_out.bin");
     let mut xf  = open_bw("output_x/x_out.bin");
-
-    let eps   = 5e-16_f64;
-    let pow_v = 1.0_f64 / 8.0;
-    let hmax  = (tf - t0) / 2.5;
-    let mut h = ((tf - t0) / 50.0).min(0.1).min(hmax);
-
-    let mut t = t0;
-    let mut x = x0;
-
-    wt(&mut tf_, t);  wx(&mut xf, &x);
-
-    while t < tf {
-        if t + h > tf { h = tf - t; }
-
-        // Evaluate all 13 stages
-        let mut stages = [[0.0_f64; 30]; 13];
-        stages[0] = hou_ode(x, t, params);
-
-        for j in 1..=12_usize {
-            let mut x_stage = x;
-            for i in 0..j {
-                let a = STAGE_A[j-1][i];
-                if a != 0.0 {
-                    for k in 0..30 { x_stage[k] += h * a * stages[i][k]; }
-                }
-            }
-            stages[j] = hou_ode(x_stage, t + C_NODES[j-1] * h, params);
-        }
-
-        // 8th and 7th order solutions
-        let mut sol8 = x;
-        let mut sol7 = x;
-        for i in 0..13 {
-            for k in 0..30 {
-                sol8[k] += h * B8[i] * stages[i][k];
-                sol7[k] += h * B7[i] * stages[i][k];
-            }
-        }
-
-        let err = {
-            let diff: [f64; 30] = {
-                let mut d = [0.0_f64; 30];
-                for k in 0..30 { d[k] = sol8[k] - sol7[k]; }
-                d
-            };
-            inf_norm_30(&diff).abs()
-        };
-        let tau = rel_tol * inf_norm_30(&x);
-
-        if err <= tau {
-            x = sol7;   // accept 7th-order solution
-            t += h;
-            wt(&mut tf_, t);  wx(&mut xf, &x);
-        }
-
-        let err_safe = if err == 0.0 { 10.0 * eps } else { err };
-        let tau_safe = tau.max(rel_tol * eps); // avoid div-by-zero
-        h = hmax.min(0.9 * h * (tau_safe / err_safe).powf(pow_v));
-
-        if h.abs() <= eps {
-            eprintln!("rk87: step size at machine precision");
-        }
+    wt(&mut tf_, t0);  wx(&mut xf, &x0);
+    let ode = |t: f64, y: &[f64], dy: &mut [f64]| {
+        dy.copy_from_slice(&hou_ode(y.try_into().unwrap(), t, params));
+    };
+    let result = rk87_solve(ode, t0, &x0, tf, &[], 30, &Rk87Options::from_tol(tol), |t, y, _| {
+        wt(&mut tf_, t);
+        wx(&mut xf, y.try_into().unwrap());
+    });
+    match result {
+        Ok(stats) => println!("  {} accepted + {} rejected steps", stats.accepted, stats.rejected),
+        Err(e) => eprintln!("{e}"),
     }
 }
 
@@ -348,12 +431,14 @@ pub fn lgvi_integ(t0: f64, tf: f64, x0: [f64; 30], h: f64, params: &Params) {
 
     wt(&mut tf_, t);  wx(&mut xf, &x);
 
-    while t < tf {
-        let (x_new, du_dr_new, m_new) = hamiltonian_map(h, params, x, x0, du_dr, m_grav);
+    let n = fixed_step_count(t0, tf, h);
+    for k in 1..=n {
+        let t_next = fixed_step_time(t0, tf, h, k, n);
+        let (x_new, du_dr_new, m_new) = hamiltonian_map(t_next - t, params, x, x0, du_dr, m_grav);
         x       = x_new;
         du_dr   = du_dr_new;
         m_grav  = m_new;
-        t      += h;
+        t       = t_next;
 
         wt(&mut tf_, t);  wx(&mut xf, &x);
     }
@@ -385,7 +470,7 @@ mod tests {
             g, m: ma*mb/(ma+mb), nu: mb/(ma+mb),
             ta, tb,
             ia: crate::math3::eye(), ib: crate::math3::eye(),
-            n, tk: tk_calc(n), a: a_calc(n), b: b_calc(n),
+            n, tk: tk_calc(n).into(), a: a_calc(n).into(), b: b_calc(n).into(),
             flyby_toggle: 0, helio_toggle: 0, sg_toggle: 0, tt_toggle: 0,
             mplanet: 0.0, a_hyp: -1.0, e_hyp: 1.5,
             i_hyp: 0.0, raan_hyp: 0.0, om_hyp: 0.0, tau_hyp: 0.0, n_hyp: 0.0,
