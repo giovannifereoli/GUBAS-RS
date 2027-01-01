@@ -141,3 +141,22 @@ def test_binary_gravity_gradient_and_limits(model):
     # with SCB's point mass of the origin subtracted, the remainder is small
     rest = BinaryGravity(eph, "barycenter", central_gm=gm).acceleration(far, t)
     assert np.linalg.norm(rest) < 1e-6 * np.linalg.norm(a_far)
+
+
+def test_toggles_come_from_ic_input(model):
+    assert model.toggles == {"flyby": 0, "helio": 0, "solar_gravity": 0, "tidal_torque": 0}
+
+
+def test_deep_copy_shares_the_model(model):
+    import copy
+
+    from gubas.scb import BinaryEphemeris, BinaryGravity
+
+    eph = BinaryEphemeris(model, 0.0, span=(0.0, 600.0))
+    grav = BinaryGravity(eph, "barycenter")
+    copied = copy.deepcopy(grav)          # what SCB does to its force models
+    assert copied.ephemeris is not eph
+    assert copied.model is model and copied.ephemeris.model is model
+    assert copied.ephemeris.x is not eph.x
+    p = np.array([3.0, -1.0, 0.5])
+    np.testing.assert_array_equal(copied.acceleration(p, 250.0), grav.acceleration(p, 250.0))

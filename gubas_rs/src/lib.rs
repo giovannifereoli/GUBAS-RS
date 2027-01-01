@@ -801,6 +801,15 @@ fn run_stm_augmented_both_py(
 
 // ── Python helpers ────────────────────────────────────────────────────────────
 
+/// Perturbation switches of `ic_input.txt` (0 = off, 1 = on), by name.
+#[cfg(feature = "extension-module")]
+fn toggle_map<T>(p: &Params<T>) -> std::collections::BTreeMap<&'static str, i32> {
+    [("flyby", p.flyby_toggle), ("helio", p.helio_toggle),
+     ("solar_gravity", p.sg_toggle), ("tidal_torque", p.tt_toggle)]
+        .into_iter()
+        .collect()
+}
+
 #[cfg(feature = "extension-module")]
 mod py_util {
     use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
@@ -981,6 +990,11 @@ impl DynamicsModel {
     /// Final time of `ic_input.txt` (s).
     #[getter]
     fn tf(&self) -> f64 { self.ics.tf }
+
+    /// Perturbation switches of `ic_input.txt`: `flyby`, `helio`,
+    /// `solar_gravity`, `tidal_torque` (0 = off, 1 = on).
+    #[getter]
+    fn toggles(&self) -> std::collections::BTreeMap<&'static str, i32> { toggle_map(&self.params) }
 
     /// Inertia integrals T_ijk of the primary (0) or secondary (1), as an
     /// (n+1, n+1, n+1) array indexed [i, j, k] (kg·km^(i+j+k)).
@@ -1260,6 +1274,11 @@ impl AugmentedDynamicsModel {
     /// Final time of `ic_input.txt` (s).
     #[getter]
     fn tf(&self) -> f64 { self.ics.tf }
+
+    /// Perturbation switches of `ic_input.txt`: `flyby`, `helio`,
+    /// `solar_gravity`, `tidal_torque` (0 = off, 1 = on).
+    #[getter]
+    fn toggles(&self) -> std::collections::BTreeMap<&'static str, i32> { toggle_map(&self.params_dual_base) }
 
     /// Total augmented state dimension: 30 + N_a + N_b.
     #[getter]

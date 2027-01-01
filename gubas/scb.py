@@ -130,6 +130,22 @@ class BinaryEphemeris:
         self.nu = model.mass_b / (model.mass_a + model.mass_b)
         self.span = (e_lo, e_hi)
 
+    def __deepcopy__(self, memo):
+        """Deep copy that shares the ``gubas_rs`` model.
+
+        The compiled model cannot be pickled, and the ephemeris only reads it
+        after construction, so copies can share it.  SCB's ``FilterOD`` and
+        ``Propagator`` deep-copy the force models they are given.
+        """
+        import copy
+
+        copied = self.__class__.__new__(self.__class__)
+        memo[id(self)] = copied
+        memo[id(self.model)] = self.model
+        for key, value in self.__dict__.items():
+            copied.__dict__[key] = copy.deepcopy(value, memo)
+        return copied
+
     # ── GUBAS time ↔ epoch ─────────────────────────────────────────────────
 
     def gubas_time(self, epoch):

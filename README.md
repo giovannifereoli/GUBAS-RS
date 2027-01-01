@@ -83,7 +83,7 @@ gubas_RUST/
 ├── tests/                      Python pytest suite
 │   ├── conftest.py             puts the repo root on sys.path
 │   ├── test_stokes.py          24 tests for gubas.stokes
-│   └── test_python_api.py      8 tests: config/ic_input, load_model, gubas.scb (skip without gubas_rs)
+│   └── test_python_api.py      10 tests: config/ic_input, load_model, gubas.scb (skip without gubas_rs)
 ├── scripts/
 │   └── hou_shell_cfg.py        original driver: config → Rust run → CSV post-processing
 ├── docs/
@@ -601,7 +601,9 @@ eph.write_spk("binary.bsp", primary_id=920065803, secondary_id=120065803,
 
 - `BinaryEphemeris` propagates the binary once on a regular grid (default 30 s) and serves `state`, `relative`, `bodies` (positions and velocities about the barycentre or the primary) and `attitude` (body → SCB frame) at any epoch by cubic Hermite interpolation of the GUBAS equations (about 1e-9 km for Didymos). `write_spk` stores both bodies about the barycentre as a type-13 SPK.
 - `BinaryGravity.acceleration` / `partial_by_position` give the gravity of both bodies on the spacecraft — each body's own T_{ijk} series to the model's order, monopole included, rotated with the propagated attitudes — and its exact gradient, which SCB uses for the variational equations instead of finite differences. With `origin="primary"` the primary's reflex acceleration is included.
-- SCB always adds the point mass of the propagation origin unless a harmonics or polyhedral field replaces it; pass that GM as `central_gm` so it is subtracted and the total is the GUBAS field. The series holds outside each body's circumscribing sphere.
+- SCB always adds the point mass of the propagation origin unless a harmonics or polyhedral field replaces it; pass that GM as `central_gm` so it is subtracted and the total is the GUBAS field. The origin must therefore be an `scb.CelestialBody` with a `grav_param` (for example the barycentre, with the binary's total GM). The series holds outside each body's circumscribing sphere.
+- The binary is a known background here: the filter estimates the spacecraft (and any SCB parameters), not the binary. To estimate the binary's orbit, spin, attitudes and Stokes coefficients together with the spacecraft, use SCB's `ForceModelGUBAS` instead.
+- SCB's propagator and filters deep-copy their force models; `BinaryEphemeris` copies share the `gubas_rs` model, which cannot be pickled.
 
 
 ---
@@ -699,6 +701,11 @@ pip install numpy scipy matplotlib fonttools maturin   # + spiceypy for gubas.sc
 The mutual-potential series is evaluated in one fused pass over its nonzero terms (potential, force and torque partials together), the coefficient tables are shared between parameter copies, and the release profile uses thin LTO. Values agree with v0.2.0 to 1e-13 (relative) for ẋ and A.
 
 ---
+
+## Changes in 0.3.1
+
+- **Python API.** `DynamicsModel.toggles` and `AugmentedDynamicsModel.toggles` return the perturbation switches of `ic_input.txt` (`flyby`, `helio`, `solar_gravity`, `tidal_torque`), so a caller can check them without reading the file.
+- **`gubas.scb`.** `BinaryEphemeris` can be deep-copied (copies share the `gubas_rs` model), so a `BinaryGravity.to_scb()` force model works inside SCB's filters, which deep-copy the propagator.
 
 ## Changes in 0.3.0
 
