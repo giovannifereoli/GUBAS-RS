@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["gubas_rs",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.101.0/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"gubas_rs/dual/struct.Dual.html\" title=\"struct gubas_rs::dual::Dual\">Dual</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.101.0/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"enum\" href=\"gubas_rs/stokes/enum.Normalization.html\" title=\"enum gubas_rs::stokes::Normalization\">Normalization</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.101.0/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"gubas_rs/integrators/struct.Rk87Options.html\" title=\"struct gubas_rs::integrators::Rk87Options\">Rk87Options</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.101.0/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"gubas_rs/integrators/struct.Rk87Stats.html\" title=\"struct gubas_rs::integrators::Rk87Stats\">Rk87Stats</a>",0],["impl&lt;T: <a class=\"trait\" href=\"https://doc.rust-lang.org/1.101.0/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a>&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.101.0/core/marker/trait.Copy.html\" title=\"trait core::marker::Copy\">Copy</a> for <a class=\"struct\" href=\"gubas_rs/series/struct.MutualPartials.html\" title=\"struct gubas_rs::series::MutualPartials\">MutualPartials</a>&lt;T&gt;",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[1570]}

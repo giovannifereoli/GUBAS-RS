@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["field_acceleration","mutual_partials","series"],"struct":["MutualPartials","Series"]};
